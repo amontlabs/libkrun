@@ -26,6 +26,7 @@ use crate::virtio::vsock::windows::sockaddr_storage::{
 use super::super::super::linux_errno::wsa_errno_to_linux;
 use super::super::defs::uapi;
 use super::super::muxer::{MuxerRx, push_packet};
+use super::super::muxer_rxq::log_guest_event;
 use super::super::packet::{TsiAcceptReq, TsiConnectReq, TsiGetnameRsp, TsiListenReq, VsockPacket};
 use super::super::proxy::{
     AddressFamily, AsRawFd, NewProxyType, OwnedFd, Proxy, ProxyError, ProxyStatus, ProxyUpdate,
@@ -275,9 +276,12 @@ fn try_listen_with(
     let bind_res = unsafe { bind(sock(proxy), sa_bytes.as_ptr() as *const SOCKADDR, sa_len) };
     if bind_res == SOCKET_ERROR {
         let e = unsafe { WSAGetLastError() };
-        warn!(
+        log_guest_event!(
+            proxy.rxq,
+            Warn,
             "bind failed: id={} addr={:?} err={e}",
-            proxy.id, effective_addr
+            proxy.id,
+            effective_addr
         );
         return listen_error(req.addr.family(), req.strict, e);
     }
@@ -291,7 +295,11 @@ fn try_listen_with(
                 // so the path stays behind as an abandoned socket. Replace
                 // the socket so the proxy can still listen elsewhere, and
                 // report the path as taken.
-                warn!("cannot pin bound UNIX socket path for cleanup: {e}");
+                log_guest_event!(
+                    proxy.rxq,
+                    Warn,
+                    "cannot pin bound UNIX socket path for cleanup: {e}"
+                );
                 if let Ok(sock) = create_stream_socket(AF_UNIX as i32) {
                     proxy.fd = unsafe { OwnedSocket::from_raw_socket(sock as RawSocket) };
                 }
@@ -305,7 +313,7 @@ fn try_listen_with(
     let listen_res = unsafe { listen(sock(proxy), clamped_backlog) };
     if listen_res == SOCKET_ERROR {
         let e = unsafe { WSAGetLastError() };
-        warn!("listen failed: id={} err={e}", proxy.id);
+        log_guest_event!(proxy.rxq, Warn, "listen failed: id={} err={e}", proxy.id);
         return listen_error(req.addr.family(), req.strict, e);
     }
 
@@ -330,7 +338,9 @@ pub(crate) fn do_connect(
     // Register first so a fast completion cannot race the FD_CONNECT watch.
     let event = EpollEvent::new(EventSet::CONNECT | EventSet::EDGE_TRIGGERED, poll_token);
     if let Err(error) = epoll.ctl_socket(ControlOperation::Add, sock(proxy), &event) {
-        warn!(
+        log_guest_event!(
+            proxy.rxq,
+            Warn,
             "could not watch connect completion: id={} err={error}",
             proxy.id
         );
@@ -484,7 +494,7 @@ pub(crate) fn process_event(proxy: &mut super::TsiStreamProxy, evset: EventSet) 
     if socket == INVALID_SOCKET {
         let e = unsafe { WSAGetLastError() };
         if e != WSAEWOULDBLOCK {
-            warn!("accept error: id={} err={e}", proxy.id);
+            log_guest_event!(proxy.rxq, Warn, "accept error: id={} err={e}", proxy.id);
         }
         return ProxyUpdate::default();
     }
@@ -492,7 +502,12 @@ pub(crate) fn process_event(proxy: &mut super::TsiStreamProxy, evset: EventSet) 
     let mut mode = 1;
     if unsafe { ioctlsocket(socket, FIONBIO, &mut mode) } == SOCKET_ERROR {
         let e = unsafe { WSAGetLastError() };
-        warn!("error setting up accepted socket: id={}, err={e}", proxy.id);
+        log_guest_event!(
+            proxy.rxq,
+            Warn,
+            "error setting up accepted socket: id={}, err={e}",
+            proxy.id
+        );
         return ProxyUpdate::default();
     }
 

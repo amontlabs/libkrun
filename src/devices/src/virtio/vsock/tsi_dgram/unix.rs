@@ -24,6 +24,8 @@ use super::super::super::linux_errno::linux_errno_raw;
 use super::super::defs;
 use super::super::defs::uapi;
 use super::super::muxer::{MuxerRx, push_packet};
+#[cfg(target_os = "macos")]
+use super::super::muxer_rxq::log_guest_event;
 use super::super::packet::{
     TsiBindReq, TsiConnectReq, TsiDatagram, TsiGetnameRsp, TsiProxyCreate, VsockPacket,
 };
@@ -89,7 +91,11 @@ pub(crate) fn create(
             }
         });
         if let Err(error) = result {
-            warn!("couldn't raise the UDP send buffer: id={id}, err={error}");
+            log_guest_event!(
+                rxq,
+                Warn,
+                "couldn't raise the UDP send buffer: id={id}, err={error}"
+            );
         }
         None
     };

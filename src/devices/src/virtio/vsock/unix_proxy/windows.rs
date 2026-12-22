@@ -10,6 +10,7 @@ use windows_sys::Win32::Networking::WinSock::{
 
 use super::super::defs::{self, uapi};
 use super::super::muxer::{MuxerRx, push_packet};
+use super::super::muxer_rxq::log_guest_event;
 use super::super::packet::VsockPacket;
 use super::super::proxy::{
     NewProxyType, OwnedFd, ProxyError, ProxyRemoval, ProxyStatus, ProxyUpdate, RawFd, RecvPkt,
@@ -40,21 +41,22 @@ pub(crate) fn create_socket(_id: u64) -> Result<OwnedFd, ProxyError> {
     Ok(owned_sock)
 }
 
-fn unix_sockaddr(path: &str) -> (SOCKADDR_UN, i32) {
+/// Returns the address of `path`, its length, and whether `path` was too long and got truncated.
+fn unix_sockaddr(path: &str) -> (SOCKADDR_UN, i32, bool) {
     let mut sa: SOCKADDR_UN = unsafe { std::mem::zeroed() };
     sa.sun_family = AF_UNIX;
     let pb = path.as_bytes();
     // Reserve the very last byte for the null terminator '\0'
     let max_len = sa.sun_path.len() - 1;
 
-    if pb.len() > max_len {
-        warn!("AF_UNIX path too long, truncating: {}", path);
-    }
-
     for (slot, &byte) in sa.sun_path.iter_mut().take(max_len).zip(pb) {
         *slot = byte as i8;
     }
-    (sa, std::mem::size_of::<SOCKADDR_UN>() as i32)
+    (
+        sa,
+        std::mem::size_of::<SOCKADDR_UN>() as i32,
+        pb.len() > max_len,
+    )
 }
 
 pub(crate) fn switch_to_connected(proxy: &mut super::UnixProxy) {
@@ -111,12 +113,19 @@ pub(crate) fn do_connect(proxy: &mut super::UnixProxy) -> ProxyUpdate {
     let path_str = match proxy.path.to_str() {
         Some(s) => s,
         None => {
-            warn!("unix proxy: invalid path");
+            log_guest_event!(proxy.rxq, Warn, "unix proxy: invalid path");
             return update;
         }
     };
 
-    let (sa, sa_len) = unix_sockaddr(path_str);
+    let (sa, sa_len, truncated) = unix_sockaddr(path_str);
+    if truncated {
+        log_guest_event!(
+            proxy.rxq,
+            Warn,
+            "AF_UNIX path too long, truncating: {path_str}"
+        );
+    }
     let res = unsafe {
         connect(
             proxy.fd.as_raw_socket() as SOCKET,
@@ -140,7 +149,12 @@ pub(crate) fn do_connect(proxy: &mut super::UnixProxy) -> ProxyUpdate {
                 EventSet::IN | EventSet::OUT | EventSet::CONNECT | EventSet::EDGE_TRIGGERED,
             ));
         } else {
-            warn!("unix proxy connect error: id={} err={e}", proxy.id);
+            log_guest_event!(
+                proxy.rxq,
+                Warn,
+                "unix proxy connect error: id={} err={e}",
+                proxy.id
+            );
         }
     }
 
@@ -201,7 +215,9 @@ pub(crate) fn sendmsg(proxy: &mut UnixProxy, pkt: &VsockPacket) -> ProxyUpdate {
     if written < data.len()
         && let Err(error) = proxy.send_queue.push(&data[written..])
     {
-        warn!(
+        log_guest_event!(
+            proxy.rxq,
+            Warn,
             "unix proxy send queue refused data: id={}, err={error:?}",
             proxy.id
         );
@@ -222,7 +238,12 @@ fn write_host(proxy: &UnixProxy, data: &[u8]) -> io::Result<usize> {
 }
 
 fn fail_write(proxy: &mut UnixProxy, error: io::Error) -> ProxyUpdate {
-    warn!("unix proxy send error: id={}, err={error}", proxy.id);
+    log_guest_event!(
+        proxy.rxq,
+        Warn,
+        "unix proxy send error: id={}, err={error}",
+        proxy.id
+    );
     proxy.close()
 }
 
@@ -415,7 +436,10 @@ pub(crate) fn new_acceptor_proxy(
         }
     };
 
-    let (sa, sa_len) = unix_sockaddr(path_str);
+    let (sa, sa_len, truncated) = unix_sockaddr(path_str);
+    if truncated {
+        warn!("AF_UNIX path too long, truncating: {path_str}");
+    }
 
     if unsafe { bind(raw_sock, &sa as *const _ as *const SOCKADDR, sa_len) } == SOCKET_ERROR {
         return Err(ProxyError::CreatingSocket(

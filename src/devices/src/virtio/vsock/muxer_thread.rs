@@ -9,7 +9,7 @@ use utils::windows::{AsRawFd, RawFd};
 
 use super::super::Queue as VirtQueue;
 use super::muxer::{MuxerRx, push_packet};
-use super::muxer_rxq::{MuxerRxQ, rx_to_pkt};
+use super::muxer_rxq::{MuxerRxQ, log_guest_event, rx_to_pkt};
 use super::packet::VsockPacket;
 use super::proxy::{NewProxyType, Proxy, ProxyRemoval, ProxyUpdate};
 use super::proxy_map::{ProxyKey, ProxyMap, RX_AVAILABLE_TOKEN};
@@ -156,12 +156,12 @@ impl MuxerThread {
         match update.remove_proxy {
             ProxyRemoval::Keep => {}
             ProxyRemoval::Immediate => {
-                warn!("immediately removing proxy: {key:?}");
+                debug!("immediately removing proxy: {key:?}");
                 self.proxy_map.write().unwrap().remove(key);
                 self.starved.lock().unwrap().remove(&key.token);
             }
             ProxyRemoval::Deferred => {
-                warn!("deferring proxy removal: {key:?}");
+                debug!("deferring proxy removal: {key:?}");
                 if self.reaper_sender.send(key).is_err() {
                     self.proxy_map.write().unwrap().remove(key);
                     self.starved.lock().unwrap().remove(&key.token);
@@ -214,7 +214,11 @@ impl MuxerThread {
                 // descriptor; close the accepted socket instead of holding
                 // it until teardown.
                 proxies.remove(new_key);
-                warn!("dropping accepted connection {new_id}: guest RX queue is full");
+                log_guest_event!(
+                    self.rxq,
+                    Warn,
+                    "dropping accepted connection {new_id}: guest RX queue is full"
+                );
             } else {
                 should_signal = true;
             }

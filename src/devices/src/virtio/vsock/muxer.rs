@@ -19,7 +19,7 @@ use super::TsiFlags;
 use super::VsockError;
 use super::defs;
 use super::defs::uapi;
-use super::muxer_rxq::{MuxerRxQ, rx_to_pkt};
+use super::muxer_rxq::{MuxerRxQ, log_guest_event, rx_to_pkt};
 use super::muxer_thread::MuxerThread;
 use super::packet::{TsiGetnameRsp, VsockPacket, address_family};
 use super::proxy::{Proxy, ProxyRemoval, ProxyStatus, ProxyUpdate};
@@ -169,7 +169,11 @@ fn queue_or_warn(rxq_mutex: &Arc<Mutex<MuxerRxQ>>, rx: MuxerRx) -> bool {
     if rxq_mutex.lock().unwrap().push(rx) {
         true
     } else {
-        warn!("guest RX queue full, dropping a pending reply");
+        log_guest_event!(
+            rxq_mutex,
+            Warn,
+            "guest RX queue full, dropping a pending reply"
+        );
         false
     }
 }
@@ -179,7 +183,7 @@ pub struct VsockMuxer {
     host_port_map: Option<HashMap<u16, u16>>,
     queue: Option<Arc<Mutex<VirtQueue>>>,
     mem: Option<GuestMemoryMmap>,
-    rxq: Arc<Mutex<MuxerRxQ>>,
+    pub(super) rxq: Arc<Mutex<MuxerRxQ>>,
     epoll: Epoll,
     interrupt: Option<InterruptTransport>,
     proxy_map: ProxyMap,
@@ -360,11 +364,11 @@ impl VsockMuxer {
         match update.remove_proxy {
             ProxyRemoval::Keep => {}
             ProxyRemoval::Immediate => {
-                info!("immediately removing proxy: {key:?}");
+                debug!("immediately removing proxy: {key:?}");
                 self.proxy_map.write().unwrap().remove(key);
             }
             ProxyRemoval::Deferred => {
-                info!("deferring proxy removal: {key:?}");
+                debug!("deferring proxy removal: {key:?}");
                 if let Some(reaper_sender) = &self.reaper_sender
                     && reaper_sender.send(key).is_err()
                 {
@@ -547,7 +551,11 @@ impl VsockMuxer {
             let id = ((req.peer_port as u64) << 32) | (defs::TSI_PROXY_PORT as u64);
             debug!("proxy connect request: id={id}");
             if self.is_host_listener_id(id) || self.is_protected_unix_path(&req.addr) {
-                warn!("rejecting guest connection to a host-side listening unix socket");
+                log_guest_event!(
+                    self.rxq,
+                    Warn,
+                    "rejecting guest connection to a host-side listening unix socket"
+                );
                 self.control_error(pkt, -libc::EACCES);
                 return;
             }
@@ -739,7 +747,11 @@ impl VsockMuxer {
             .contains(TsiFlags::FAIL_ON_TCP_PUBLICATION_ERROR);
         let id = ((req.peer_port as u64) << 32) | (defs::TSI_PROXY_PORT as u64);
         if self.is_host_listener_id(id) || self.is_protected_unix_path(&req.addr) {
-            warn!("rejecting guest listen on a host-side listening unix socket");
+            log_guest_event!(
+                self.rxq,
+                Warn,
+                "rejecting guest listen on a host-side listening unix socket"
+            );
             self.push_packet(MuxerRx::ListenResponse {
                 request_id: pkt.control_request_id(),
                 operation: pkt.control_operation(),
@@ -1052,7 +1064,11 @@ impl VsockMuxer {
                 if let Some(limit) = self.proxy_limit
                     && proxy_map.len() >= limit
                 {
-                    warn!("refusing guest connection: proxy limit reached");
+                    log_guest_event!(
+                        self.rxq,
+                        Warn,
+                        "refusing guest connection: proxy limit reached"
+                    );
                     self.push_packet(MuxerRx::Reset {
                         local_port: pkt.dst_port(),
                         peer_port: pkt.src_port(),
@@ -1062,7 +1078,11 @@ impl VsockMuxer {
                 let mem = self.mem.as_ref().unwrap();
                 let queue = self.queue.as_ref().unwrap();
                 if *listen {
-                    warn!("Attempting to connect a socket that is listening, sending rst");
+                    log_guest_event!(
+                        self.rxq,
+                        Warn,
+                        "Attempting to connect a socket that is listening, sending rst"
+                    );
                     let rx = MuxerRx::Reset {
                         local_port: pkt.dst_port(),
                         peer_port: pkt.src_port(),
@@ -1089,7 +1109,9 @@ impl VsockMuxer {
                 ) {
                     Ok(unix) => unix,
                     Err(e) => {
-                        error!(
+                        log_guest_event!(
+                            self.rxq,
+                            Error,
                             "error creating unix proxy for port {}, sending rst: {e}",
                             pkt.dst_port()
                         );
@@ -1105,7 +1127,9 @@ impl VsockMuxer {
                     unix.status(),
                     ProxyStatus::Connected | ProxyStatus::Connecting
                 ) {
-                    error!(
+                    log_guest_event!(
+                        self.rxq,
+                        Error,
                         "error connecting unix proxy for port {} to {}, sending rst",
                         pkt.dst_port(),
                         path.display()
@@ -1290,7 +1314,7 @@ impl VsockMuxer {
             uapi::VSOCK_OP_CREDIT_UPDATE => self.process_op_credit_update(pkt),
             uapi::VSOCK_OP_RW => self.process_stream_rw(pkt),
             uapi::VSOCK_OP_RST => self.process_stream_rst(pkt),
-            _ => warn!("stream: unhandled op={}", pkt.op()),
+            _ => log_guest_event!(self.rxq, Warn, "stream: unhandled op={}", pkt.op()),
         }
         Ok(())
     }
@@ -1339,16 +1363,21 @@ mod stream_tests {
     #[cfg(unix)]
     use std::os::unix::net::UnixStream;
     use std::process;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+    use log::LevelFilter;
     use vm_memory::{Bytes, GuestAddress};
 
     use super::*;
+    use crate::log_budget::LogBudget;
+    use crate::virtio::VirtioDevice;
     use crate::virtio::descriptor_utils::{DescriptorType, create_descriptor_chain};
     use crate::virtio::queue::{VIRTQ_DESC_F_WRITE, tests::VirtQueue as TestQueue};
+    use crate::virtio::vsock::Vsock;
     use crate::virtio::vsock::packet::VSOCK_PKT_HDR_SIZE;
     #[cfg(unix)]
     use crate::virtio::vsock::proxy::AddressFamily;
+    use crate::virtio::vsock::test_log::capture_log;
     use crate::virtio::vsock::unix_proxy::UnixAcceptorProxy;
 
     #[cfg(unix)]
@@ -1391,6 +1420,62 @@ mod stream_tests {
         mem.write_slice(data, GuestAddress(0x4000 + VSOCK_PKT_HDR_SIZE as u64))
             .unwrap();
         VsockPacket::from_tx_virtq_head(&chain).unwrap()
+    }
+
+    #[test]
+    fn guest_triggered_messages_share_a_log_budget() {
+        const LISTENING_PORT: u32 = 1234;
+        const UNKNOWN_OP: u16 = 0xff;
+
+        let mut vsock = Vsock::new(
+            3,
+            None,
+            Some(HashMap::from([(
+                LISTENING_PORT,
+                (PathBuf::from("/nonexistent"), true),
+            )])),
+            TsiFlags::empty(),
+            None,
+            None,
+        )
+        .unwrap();
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x8000)]).unwrap();
+        vsock.muxer.mem = Some(mem.clone());
+        vsock.muxer.queue = Some(Arc::new(Mutex::new(VirtQueue::new(256))));
+
+        // One message each, from the device, the muxer and the function that queues replies.
+        let trigger_all = |vsock: &mut Vsock| {
+            vsock.read_config(100, &mut [0]);
+            vsock.write_config(0, &[0]);
+            for op in [uapi::VSOCK_OP_REQUEST, UNKNOWN_OP] {
+                let packet = guest_stream_packet_with_body(&mem, op, 2345, LISTENING_PORT, 0, &[]);
+                vsock.muxer.send_stream_pkt(&packet).unwrap();
+            }
+            let reset = || MuxerRx::Reset {
+                local_port: LISTENING_PORT,
+                peer_port: 2345,
+            };
+            while !vsock.muxer.rxq.lock().unwrap().is_full() {
+                vsock.muxer.push_packet(reset());
+            }
+            vsock.muxer.push_packet(reset());
+            while vsock.muxer.rxq.lock().unwrap().pop().is_some() {}
+        };
+
+        let set_budget = |vsock: &Vsock, messages| {
+            vsock.muxer.rxq.lock().unwrap().log_budget =
+                LogBudget::new(messages, 0, 1, Instant::now());
+        };
+        set_budget(&vsock, 5);
+        let logged = capture_log(LevelFilter::Warn, || {
+            trigger_all(&mut vsock);
+            trigger_all(&mut vsock);
+        });
+        assert_eq!(logged.len(), 5, "{logged:?}");
+
+        set_budget(&vsock, 1);
+        let logged = capture_log(LevelFilter::Warn, || trigger_all(&mut vsock));
+        assert_eq!(logged.len(), 1, "{logged:?}");
     }
 
     #[cfg(windows)]

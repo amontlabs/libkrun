@@ -18,11 +18,36 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
+use std::time::Instant;
 
 use super::defs;
 use super::defs::uapi;
 use super::muxer::MuxerRx;
 use super::packet::{TsiAcceptRsp, TsiConnectRsp, TsiListenRsp, VsockPacket};
+use crate::log_budget::LogBudget;
+
+/// Log a message the guest can trigger at will, within the log budget of its device. The
+/// calling thread must not hold the lock of `$rxq`.
+macro_rules! log_guest_event {
+    ($rxq:expr, $level:ident, $($arg:tt)+) => {{
+        let level = log::Level::$level;
+        // A message that the filter drops must not use up the budget of those it keeps.
+        if log::log_enabled!(level) {
+            let admitted = $rxq
+                .lock()
+                .unwrap()
+                .log_budget
+                .spend(1, std::time::Instant::now());
+            if let Some(suppressed) = admitted {
+                if suppressed > 0 {
+                    log::log!(level, "{suppressed} vsock messages suppressed");
+                }
+                log::log!(level, $($arg)+);
+            }
+        }
+    }};
+}
+pub(super) use log_guest_event;
 
 #[derive(Default)]
 struct StreamCredit {
@@ -41,12 +66,18 @@ pub struct MuxerRxQ {
     /// budget. Shared by every proxy through its `rxq` reference. Starts
     /// unbounded; a configured muxer replaces it with the caller's budget.
     pub(super) send_budget: Arc<AtomicUsize>,
+    /// Bounds how many messages the guest can make the device log, see
+    /// `log_guest_event`. Kept here because everything that handles guest
+    /// packets shares this queue.
+    pub(super) log_budget: LogBudget,
     #[cfg(feature = "tsi-fault-injection")]
     pub(super) faults: super::tsi_control_faults::Injector,
 }
 
 impl MuxerRxQ {
     const SIZE: usize = defs::MUXER_RXQ_SIZE;
+    const LOG_BUDGET_MESSAGES: u32 = 20;
+    const LOG_BUDGET_MESSAGES_PER_SECOND: u32 = 1;
 
     /// Trivial RX queue constructor.
     pub fn new() -> Self {
@@ -55,6 +86,12 @@ impl MuxerRxQ {
             synced: true,
             stream_credit: BTreeMap::new(),
             send_budget: Arc::new(AtomicUsize::new(usize::MAX)),
+            log_budget: LogBudget::new(
+                Self::LOG_BUDGET_MESSAGES,
+                Self::LOG_BUDGET_MESSAGES_PER_SECOND,
+                1,
+                Instant::now(),
+            ),
             #[cfg(feature = "tsi-fault-injection")]
             faults: super::tsi_control_faults::Injector::default(),
         }
@@ -357,6 +394,13 @@ pub fn rx_to_pkt(cid: u64, rx: MuxerRx, pkt: &mut VsockPacket) {
 }
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+    use std::thread;
+    use std::time::Duration;
+
+    use log::{Level, LevelFilter};
+
+    use super::super::test_log::capture_log;
     use super::*;
 
     #[test]
@@ -388,5 +432,41 @@ mod tests {
             Some(MuxerRx::CreditRequest { fwd_cnt: 50, .. })
         ));
         assert!(rxq.is_empty());
+    }
+
+    #[test]
+    fn guest_messages_dropped_by_the_filter_do_not_use_up_the_budget() {
+        let rxq = Mutex::new(MuxerRxQ::new());
+        rxq.lock().unwrap().log_budget = LogBudget::new(1, 0, 1, Instant::now());
+
+        let logged = capture_log(LevelFilter::Error, || {
+            for _ in 0..10 {
+                log_guest_event!(rxq, Warn, "not logged");
+            }
+            log_guest_event!(rxq, Error, "logged");
+            log_guest_event!(rxq, Error, "over budget");
+        });
+        assert_eq!(logged, [(Level::Error, "logged".to_string())]);
+    }
+
+    #[test]
+    fn suppressed_guest_messages_are_reported_at_the_level_of_the_next_one() {
+        let rxq = Mutex::new(MuxerRxQ::new());
+        rxq.lock().unwrap().log_budget = LogBudget::new(2, 1000, 1, Instant::now());
+
+        // The flood outpaces the budget, which then recovers enough for one more message.
+        let logged = capture_log(LevelFilter::Error, || {
+            for _ in 0..1000 {
+                log_guest_event!(rxq, Error, "flood");
+            }
+            thread::sleep(Duration::from_millis(10));
+            log_guest_event!(rxq, Error, "after");
+        });
+        let [.., (notice_level, notice), (_, last)] = &logged[..] else {
+            panic!("{logged:?}");
+        };
+        assert_eq!(*notice_level, Level::Error);
+        assert!(notice.ends_with(" vsock messages suppressed"), "{notice}");
+        assert_eq!(last, "after");
     }
 }

@@ -16,6 +16,8 @@ mod proxy;
 mod proxy_map;
 mod reaper;
 mod send_queue;
+#[cfg(test)]
+mod test_log;
 #[cfg(target_os = "macos")]
 mod timesync;
 #[cfg(feature = "tsi-fault-injection")]

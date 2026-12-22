@@ -9,7 +9,7 @@ use super::super::Queue as VirtQueue;
 use super::defs;
 use super::defs::uapi;
 use super::muxer::{MuxerRx, push_packet};
-use super::muxer_rxq::MuxerRxQ;
+use super::muxer_rxq::{MuxerRxQ, log_guest_event};
 use super::packet::{TsiAcceptReq, TsiConnectReq, TsiListenReq, VsockPacket};
 
 use super::proxy::{
@@ -273,11 +273,26 @@ impl TsiStreamProxy {
 
     fn abort_send(&mut self, error: EnqueueError) -> ProxyUpdate {
         match error {
-            EnqueueError::Capacity => warn!("send queue capacity exceeded: id={}", self.id),
+            EnqueueError::Capacity => log_guest_event!(
+                self.rxq,
+                Warn,
+                "send queue capacity exceeded: id={}",
+                self.id
+            ),
             EnqueueError::Budget => {
-                warn!("aggregate send queue budget exceeded: id={}", self.id)
+                log_guest_event!(
+                    self.rxq,
+                    Warn,
+                    "aggregate send queue budget exceeded: id={}",
+                    self.id
+                )
             }
-            EnqueueError::Alloc => error!("could not allocate send queue storage: id={}", self.id),
+            EnqueueError::Alloc => log_guest_event!(
+                self.rxq,
+                Error,
+                "could not allocate send queue storage: id={}",
+                self.id
+            ),
         }
         self.reset_after_error()
     }
@@ -291,7 +306,12 @@ impl TsiStreamProxy {
     }
 
     fn fail_write(&mut self, err: io::Error) -> ProxyUpdate {
-        warn!("error writing to host socket: id={}, err={err}", self.id);
+        log_guest_event!(
+            self.rxq,
+            Warn,
+            "error writing to host socket: id={}, err={err}",
+            self.id
+        );
         self.reset_after_error()
     }
 

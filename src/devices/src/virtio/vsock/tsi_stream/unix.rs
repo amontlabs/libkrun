@@ -35,6 +35,7 @@ use nix::sys::socket::{
 use super::super::super::linux_errno::linux_errno_raw;
 use super::super::defs;
 use super::super::muxer::{MuxerRx, push_packet, tsi_unix_path};
+use super::super::muxer_rxq::log_guest_event;
 use super::super::packet::{TsiAcceptReq, TsiConnectReq, TsiGetnameRsp, TsiListenReq, VsockPacket};
 use super::super::proxy::{
     NewProxyType, Proxy, ProxyError, ProxyRemoval, ProxyStatus, ProxyUpdate, RecvPkt,
@@ -282,7 +283,7 @@ fn try_listen(
                         0
                     }
                     Err(e) => {
-                        warn!("proxy: id={} err={}", proxy.id, e);
+                        log_guest_event!(proxy.rxq, Warn, "proxy: id={} err={}", proxy.id, e);
                         #[cfg(target_os = "macos")]
                         let errno = -linux_errno_raw(e as i32);
                         #[cfg(target_os = "linux")]
@@ -291,7 +292,7 @@ fn try_listen(
                     }
                 },
                 Err(e) => {
-                    warn!("proxy: id={} err={}", proxy.id, e);
+                    log_guest_event!(proxy.rxq, Warn, "proxy: id={} err={}", proxy.id, e);
                     #[cfg(target_os = "macos")]
                     let errno = -linux_errno_raw(e as i32);
                     #[cfg(target_os = "linux")]
@@ -301,7 +302,7 @@ fn try_listen(
             }
         }
         Err(e) => {
-            warn!("tcp bind: id={} err={}", proxy.id, e);
+            log_guest_event!(proxy.rxq, Warn, "tcp bind: id={} err={}", proxy.id, e);
             #[cfg(target_os = "macos")]
             let errno = -linux_errno_raw(e as i32);
             #[cfg(target_os = "linux")]
@@ -844,13 +845,23 @@ pub(crate) fn process_event(proxy: &mut super::TsiStreamProxy, evset: EventSet) 
         Ok(fd) => fd,
         Err(Errno::EAGAIN | Errno::EINTR) => return ProxyUpdate::default(),
         Err(e) => {
-            warn!("error accepting connection: id={}, err={e}", proxy.id);
+            log_guest_event!(
+                proxy.rxq,
+                Warn,
+                "error accepting connection: id={}, err={e}",
+                proxy.id
+            );
             return ProxyUpdate::default();
         }
     };
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
     if let Err(e) = set_stream_socket_options(&fd) {
-        warn!("error setting up accepted socket: id={}, err={e}", proxy.id);
+        log_guest_event!(
+            proxy.rxq,
+            Warn,
+            "error setting up accepted socket: id={}, err={e}",
+            proxy.id
+        );
         return ProxyUpdate::default();
     }
     ProxyUpdate {
