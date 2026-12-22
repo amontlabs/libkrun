@@ -5,9 +5,15 @@
 pub mod device;
 #[cfg(feature = "blk")]
 mod worker;
+#[cfg(feature = "blk")]
+mod write_hook;
+#[cfg(all(test, feature = "blk", unix))]
+mod write_hook_tests;
 
 #[cfg(feature = "blk")]
 pub use self::device::{Block, CacheType};
+#[cfg(feature = "blk")]
+pub use self::write_hook::{BlockChange, BlockChangeKind, BlockChangeVerdict, BlockWriteHook};
 
 use vm_memory::GuestMemoryError;
 

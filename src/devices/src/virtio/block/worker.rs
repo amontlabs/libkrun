@@ -2,6 +2,7 @@ use crate::virtio::descriptor_utils::{Reader, Writer};
 
 use super::super::DeviceQueue;
 use super::device::{CacheType, DiskProperties};
+use super::write_hook::{BlockChangeKind, BlockChangeVerdict};
 use crate::virtio::DescriptorChain;
 
 use crate::virtio::InterruptTransport;
@@ -28,7 +29,9 @@ pub enum RequestError {
     DiscardingToZero(io::Error),
     FlushingToDisk(io::Error),
     InvalidDataLength,
+    OutOfRange,
     ReadingFromDescriptor(io::Error),
+    RefusedByWriteHook(io::Error),
     WritingToDescriptor(io::Error),
     WritingZeroes(io::Error),
     UnknownRequest,
@@ -46,9 +49,9 @@ pub enum RequestError {
 #[derive(Copy, Clone, Default)]
 #[repr(C)]
 pub struct RequestHeader {
-    request_type: u32,
-    _reserved: u32,
-    sector: u64,
+    pub(super) request_type: u32,
+    pub(super) _reserved: u32,
+    pub(super) sector: u64,
 }
 // Safe because RequestHeader only contains plain data.
 unsafe impl ByteValued for RequestHeader {}
@@ -56,9 +59,9 @@ unsafe impl ByteValued for RequestHeader {}
 #[derive(Copy, Clone, Default)]
 #[repr(C)]
 pub struct DiscardWriteData {
-    sector: u64,
-    num_sectors: u32,
-    flags: u32,
+    pub(super) sector: u64,
+    pub(super) num_sectors: u32,
+    pub(super) flags: u32,
 }
 // Safe because DiscardWriteData only contains plain data.
 unsafe impl ByteValued for DiscardWriteData {}
@@ -344,6 +347,11 @@ impl BlockWorker {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn process_requests(&mut self) {
+        self.process_virtio_queues(None);
+    }
+
     fn add_used(&mut self, head_index: u16, len: u32) {
         if let Err(e) = self.device_queue.queue.add_used(&self.mem, head_index, len) {
             error!("failed to add used elements to the queue: {e:?}");
@@ -528,17 +536,22 @@ impl BlockWorker {
             }
             VIRTIO_BLK_T_OUT => {
                 let data_len = reader.available_bytes();
-                let offset = request_header
-                    .sector
-                    .checked_mul(512)
-                    .ok_or(RequestError::InvalidDataLength)?;
                 if !data_len.is_multiple_of(512) {
-                    Err(RequestError::InvalidDataLength)
-                } else {
-                    reader
-                        .read_to_at(disk, data_len, offset)
-                        .map_err(RequestError::ReadingFromDescriptor)
+                    return Err(RequestError::InvalidDataLength);
                 }
+                let change = disk.checked_range(
+                    BlockChangeKind::Write,
+                    request_header.sector,
+                    data_len as u64 / 512,
+                )?;
+                disk.change(change, |verdict| {
+                    if verdict == BlockChangeVerdict::ProceedAndReport {
+                        disk.write_and_report(reader, change.offset, data_len)
+                    } else {
+                        reader.read_to_at(disk, data_len, change.offset)
+                    }
+                    .map_err(RequestError::ReadingFromDescriptor)
+                })
             }
             VIRTIO_BLK_T_FLUSH => match disk.cache_type() {
                 CacheType::Writeback => {
@@ -565,37 +578,43 @@ impl BlockWorker {
                 let discard_write_data: DiscardWriteData = reader
                     .read_obj()
                     .map_err(RequestError::ReadingFromDescriptor)?;
-                let offset = discard_write_data
-                    .sector
-                    .checked_mul(512)
-                    .ok_or(RequestError::InvalidDataLength)?;
-                disk.file
-                    .write()
-                    .unwrap()
-                    .discard_to_any(offset, discard_write_data.num_sectors as u64 * 512)
-                    .map_err(RequestError::Discarding)?;
-                Ok(0)
+                let change = disk.checked_range(
+                    BlockChangeKind::Discard,
+                    discard_write_data.sector,
+                    discard_write_data.num_sectors.into(),
+                )?;
+                disk.change(change, |_| {
+                    disk.file
+                        .write()
+                        .unwrap()
+                        .discard_to_any(change.offset, change.len)
+                        .map_err(RequestError::Discarding)?;
+                    Ok(0)
+                })
             }
             VIRTIO_BLK_T_WRITE_ZEROES => {
                 let discard_write_data: DiscardWriteData = reader
                     .read_obj()
                     .map_err(RequestError::ReadingFromDescriptor)?;
-                let offset = discard_write_data
-                    .sector
-                    .checked_mul(512)
-                    .ok_or(RequestError::InvalidDataLength)?;
+                let change = disk.checked_range(
+                    BlockChangeKind::WriteZeroes,
+                    discard_write_data.sector,
+                    discard_write_data.num_sectors.into(),
+                )?;
                 let unmap = (discard_write_data.flags & VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP) != 0;
-                let mut diskfile = disk.file.write().unwrap();
-                if unmap {
-                    diskfile
-                        .discard_to_zero(offset, discard_write_data.num_sectors as u64 * 512)
-                        .map_err(RequestError::DiscardingToZero)?;
-                } else {
-                    diskfile
-                        .write_zeroes(offset, discard_write_data.num_sectors as u64 * 512)
-                        .map_err(RequestError::WritingZeroes)?;
-                }
-                Ok(0)
+                disk.change(change, |_| {
+                    let mut diskfile = disk.file.write().unwrap();
+                    if unmap {
+                        diskfile
+                            .discard_to_zero(change.offset, change.len)
+                            .map_err(RequestError::DiscardingToZero)?;
+                    } else {
+                        diskfile
+                            .write_zeroes(change.offset, change.len)
+                            .map_err(RequestError::WritingZeroes)?;
+                    }
+                    Ok(0)
+                })
             }
             _ => Err(RequestError::UnknownRequest),
         }
