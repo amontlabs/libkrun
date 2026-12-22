@@ -816,6 +816,14 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, ConfigurationError> 
             vm_resources.external_kernel = Some(kernel);
         }
         PayloadKind::Firmware { path } => {
+            #[cfg(target_arch = "x86_64")]
+            if builder_cfg.ravine_ring_size.is_some() {
+                return Err(ConfigurationError::conflicting(
+                    "ravine_ring",
+                    "payload",
+                    "a shared ring on x86_64 requires a direct kernel payload, not firmware",
+                ));
+            }
             vm_resources
                 .set_firmware_config(crate::vmm::vmm_config::firmware::FirmwareConfig { path });
         }

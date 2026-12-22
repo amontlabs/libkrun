@@ -367,7 +367,7 @@ impl NetWorker {
                         read_count += limit - read_count;
                     }
                     Err(e) => {
-                        log::error!("Failed to read slice: {e:?}");
+                        log::debug!("Failed to read slice: {e:?}");
                         read_count = 0;
                         break;
                     }

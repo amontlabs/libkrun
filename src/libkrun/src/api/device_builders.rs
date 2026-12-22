@@ -1902,9 +1902,11 @@ impl BlockDevice {
     ///
     /// `hook` is an
     /// `int32_t (*)(const void *user, uint32_t kind, uint64_t offset, uint64_t len)`.
-    /// `kind` is 0 for a write, 1 for a write of zeroes and 2 for a discard. The byte range
-    /// always lies inside the disk, and still holds its old bytes during the call. Requests
-    /// outside the disk fail without a call. The return value decides what happens:
+    /// `kind` is 0 for a write, 1 for a write of zeroes and 2 for a discard. `offset` and `len` are
+    /// byte offsets in guest disk space (not host file offsets for qcow2 or VMDK); the range
+    /// always lies inside the disk (empty ranges with `len == 0` may still reach the hook) and
+    /// still holds its old bytes during the call. Requests outside the disk fail without a call.
+    /// The return value decides what happens:
     ///
     /// - 0: the change proceeds.
     /// - 1: the change proceeds, and the function set with
@@ -1914,13 +1916,12 @@ impl BlockDevice {
     /// - Anything else: the request fails with an I/O error and the disk is unchanged.
     ///
     /// The hooks run on the device's worker thread, one at a time, and the guest's request waits
-    /// for them.
+    /// for them. A hook must not wait on a VM pause or device reset.
     ///
     /// Returns [`ConfigurationError::InvalidArg`] if `hook` is null.
     ///
     /// `hook` must have the type above, which libkrun cannot check. `user` is passed to every
-    /// hook as is. Both must stay valid, and usable from another thread, for as long as the VM
-    /// exists.
+    /// hook as is. Both must stay valid, and usable from another thread, until the process exits.
     // ffier cannot export an `unsafe fn`, so the documentation states what the caller must ensure.
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn set_write_hook(
@@ -1945,8 +1946,8 @@ impl BlockDevice {
     ///
     /// Returns [`ConfigurationError::InvalidArg`] if `written` is null.
     ///
-    /// `written` must have the type above, which libkrun cannot check, and stay valid for as long as
-    /// the VM exists.
+    /// `written` must have the type above, which libkrun cannot check, and stay valid until the
+    /// process exits.
     // ffier cannot export an `unsafe fn`, so the documentation states what the caller must ensure.
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn set_written_hook(&mut self, written: *const c_void) -> Result<(), ConfigurationError> {
@@ -1966,8 +1967,8 @@ impl BlockDevice {
     ///
     /// Returns [`ConfigurationError::InvalidArg`] if `done` is null.
     ///
-    /// `done` must have the type above, which libkrun cannot check, and stay valid for as long as
-    /// the VM exists.
+    /// `done` must have the type above, which libkrun cannot check, and stay valid until the
+    /// process exits.
     // ffier cannot export an `unsafe fn`, so the documentation states what the caller must ensure.
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn set_done_hook(&mut self, done: *const c_void) -> Result<(), ConfigurationError> {
