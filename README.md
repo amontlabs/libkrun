@@ -1,3 +1,15 @@
+> [!NOTE]
+> **Ravine fork of [libkrun](https://github.com/libkrun/libkrun)** (`amontlabs/libkrun`).
+>
+> `ravine` is the default branch of `amontlabs/libkrun`, rebased onto each upstream `libkrun` release (currently `v2.0.0`), while `main` mirrors `libkrun/libkrun` `main` unchanged.
+>
+> `ravine` is `v2.0.0` plus Ravine's upstream PRs ([#1109](https://github.com/libkrun/libkrun/pull/1109)–[#1117](https://github.com/libkrun/libkrun/pull/1117)) and additions specific to [Ravine](https://github.com/amontlabs/ravine): `virtio-blk` write hooks, a shared kernel report ring, guest log rate limiting, and dropping malformed TX frames.
+>
+> See [RAVINE.md](RAVINE.md) for the change ledger, upstream PR links, and release tags. For unmodified `libkrun`, use [libkrun/libkrun](https://github.com/libkrun/libkrun).
+
+---
+
+
 <picture>
    <source media="(prefers-color-scheme: dark)" srcset="docs/images/libkrun_logo_horizontal_darkmode.png">
    <source media="(prefers-color-scheme: light)" srcset="docs/images/libkrun_logo_horizontal.png">
