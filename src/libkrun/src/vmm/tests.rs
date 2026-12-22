@@ -1,6 +1,7 @@
 use std::env;
 use std::process::Command;
 use std::thread;
+use std::time::Duration;
 
 use arch::{IRQ_BASE, IRQ_MAX, MMIO_MEM_START};
 use crossbeam_channel::{Receiver, unbounded};
@@ -11,6 +12,7 @@ use vm_memory::GuestAddress;
 
 use super::device_manager::irq::IrqAllocator;
 use super::vstate::VcpuEvent;
+use super::waited_ctl::{WaitError, waited_ctl};
 use super::*;
 
 fn test_vmm(vm: Vm, arch_memory_info: ArchMemoryInfo, vcpus_handles: Vec<VcpuHandle>) -> Vmm {
@@ -99,6 +101,7 @@ fn check_terminal_responses(test_name: &str, control: VmCtl) {
     match control {
         VmCtl::Pause => vmm.pause().unwrap(),
         VmCtl::Resume => vmm.resume().unwrap(),
+        VmCtl::PauseWait(_) | VmCtl::ResumeWait(_) => unreachable!(),
     }
     panic!("VM control returned after a terminal vCPU response");
 }
@@ -259,4 +262,50 @@ fn test_retried_resume_waits_for_a_stuck_vcpu() {
             "{events:?}"
         );
     }
+}
+
+#[test]
+fn test_waited_requests_go_through_the_event_loop() {
+    if !in_own_process("vmm::tests::test_waited_requests_go_through_the_event_loop") {
+        return;
+    }
+
+    let mut arch_memory_info = ArchMemoryInfo::default();
+    let vm = Vm::new(&mut arch_memory_info, false).unwrap();
+    let (event_sender, event_receiver) = unbounded();
+    let (response_sender, response_receiver) = unbounded();
+    let (id_sender, id_receiver) = unbounded();
+    // Answers one pause and one resume, then exits, so that the next pause fails.
+    let vcpu_thread = thread::spawn(move || {
+        let vcpu = HvfVcpu::new(0, false).unwrap();
+        id_sender.send(vcpu.id()).unwrap();
+        for event in event_receiver.iter().take(2) {
+            let response = match event {
+                VcpuEvent::Pause => VcpuResponse::Paused,
+                VcpuEvent::Resume(_) => VcpuResponse::Resumed,
+            };
+            response_sender.send(response).unwrap();
+        }
+    });
+    let hvf_id = id_receiver.recv().unwrap();
+    let handle = VcpuHandle::new(event_sender, response_receiver, hvf_id, vcpu_thread);
+    let vmm = Arc::new(Mutex::new(test_vmm(vm, arch_memory_info, vec![handle])));
+    let vm_ctl_tx = vmm.lock().unwrap().vm_ctl_sender();
+    let mut event_manager = EventManager::new().unwrap();
+    event_manager.add_subscriber(vmm.clone()).unwrap();
+
+    let mut request = |ctl: fn(WaitedCtl) -> VmCtl| {
+        let (request, waiter) = waited_ctl();
+        vm_ctl_tx.send(ctl(request)).unwrap();
+        event_manager.run_with_timeout(10_000).unwrap();
+        waiter.wait(Duration::ZERO)
+    };
+    assert_eq!(request(VmCtl::PauseWait), Ok(()));
+    assert!(vmm.lock().unwrap().paused);
+    assert_eq!(request(VmCtl::ResumeWait), Ok(()));
+    assert!(!vmm.lock().unwrap().paused);
+
+    let result = request(VmCtl::PauseWait);
+    assert!(matches!(result, Err(WaitError::Failed(_))), "{result:?}");
+    assert!(!vmm.lock().unwrap().paused);
 }
