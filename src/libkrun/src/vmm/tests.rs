@@ -1,6 +1,7 @@
 use std::env;
 use std::process::Command;
 use std::thread;
+use std::time::Duration;
 
 use arch::{IRQ_BASE, IRQ_MAX, MMIO_MEM_START};
 use crossbeam_channel::{Receiver, unbounded};
@@ -11,6 +12,7 @@ use vm_memory::GuestAddress;
 
 use super::device_manager::irq::IrqAllocator;
 use super::vstate::VcpuEvent;
+use super::waited_ctl::{WaitError, waited_ctl};
 use super::*;
 
 fn test_vmm(vm: Vm, arch_memory_info: ArchMemoryInfo, vcpus_handles: Vec<VcpuHandle>) -> Vmm {
@@ -74,7 +76,7 @@ fn check_terminal_responses(test_name: &str, control: VmCtl) {
     let (event_sender, event_receiver) = unbounded();
     let (response_sender, response_receiver) = unbounded();
     let (id_sender, id_receiver) = unbounded();
-    let resume = matches!(control, VmCtl::Resume);
+    let resume = matches!(control, VmCtl::Resume(_));
     let vcpu_thread = thread::spawn(move || {
         let vcpu = HvfVcpu::new(0, false).unwrap();
         id_sender.send(vcpu.id()).unwrap();
@@ -97,8 +99,8 @@ fn check_terminal_responses(test_name: &str, control: VmCtl) {
     vmm.paused = resume;
 
     match control {
-        VmCtl::Pause => vmm.pause().unwrap(),
-        VmCtl::Resume => vmm.resume().unwrap(),
+        VmCtl::Pause(_) => vmm.pause().unwrap(),
+        VmCtl::Resume(_) => vmm.resume().unwrap(),
     }
     panic!("VM control returned after a terminal vCPU response");
 }
@@ -107,7 +109,7 @@ fn check_terminal_responses(test_name: &str, control: VmCtl) {
 fn test_pause_handles_terminal_responses() {
     check_terminal_responses(
         "vmm::tests::test_pause_handles_terminal_responses",
-        VmCtl::Pause,
+        VmCtl::Pause(waited_ctl().0),
     );
 }
 
@@ -115,7 +117,7 @@ fn test_pause_handles_terminal_responses() {
 fn test_resume_handles_terminal_responses() {
     check_terminal_responses(
         "vmm::tests::test_resume_handles_terminal_responses",
-        VmCtl::Resume,
+        VmCtl::Resume(waited_ctl().0),
     );
 }
 
@@ -181,7 +183,7 @@ fn test_pause_and_resume_recover_from_a_stuck_vcpu() {
     let mut event_manager = EventManager::new().unwrap();
     let event = EpollEvent::new(EventSet::IN, vmm.vm_ctl_rx.as_raw_fd() as u64);
     for _ in 0..2 {
-        vmm.vm_ctl_tx.send(VmCtl::Pause).unwrap();
+        vmm.vm_ctl_tx.send(VmCtl::Pause(waited_ctl().0)).unwrap();
     }
 
     let guard = gate.lock().unwrap();
@@ -264,4 +266,50 @@ fn test_retried_resume_waits_for_a_stuck_vcpu() {
             "{events:?}"
         );
     }
+}
+
+#[test]
+fn test_waited_requests_go_through_the_event_loop() {
+    if !in_own_process("vmm::tests::test_waited_requests_go_through_the_event_loop") {
+        return;
+    }
+
+    let mut arch_memory_info = ArchMemoryInfo::default();
+    let vm = Vm::new(&mut arch_memory_info, false).unwrap();
+    let (event_sender, event_receiver) = unbounded();
+    let (response_sender, response_receiver) = unbounded();
+    let (id_sender, id_receiver) = unbounded();
+    // Answers one pause and one resume, then exits, so that the next pause fails.
+    let vcpu_thread = thread::spawn(move || {
+        let vcpu = HvfVcpu::new(0, false).unwrap();
+        id_sender.send(vcpu.id()).unwrap();
+        for event in event_receiver.iter().take(2) {
+            let response = match event {
+                VcpuEvent::Pause => VcpuResponse::Paused,
+                VcpuEvent::Resume(_) => VcpuResponse::Resumed,
+            };
+            response_sender.send(response).unwrap();
+        }
+    });
+    let hvf_id = id_receiver.recv().unwrap();
+    let handle = VcpuHandle::new(event_sender, response_receiver, hvf_id, vcpu_thread);
+    let vmm = Arc::new(Mutex::new(test_vmm(vm, arch_memory_info, vec![handle])));
+    let vm_ctl_tx = vmm.lock().unwrap().vm_ctl_sender();
+    let mut event_manager = EventManager::new().unwrap();
+    event_manager.add_subscriber(vmm.clone()).unwrap();
+
+    let mut request = |ctl: fn(WaitedCtl) -> VmCtl| {
+        let (request, waiter) = waited_ctl();
+        vm_ctl_tx.send(ctl(request)).unwrap();
+        event_manager.run_with_timeout(10_000).unwrap();
+        waiter.wait(Duration::ZERO)
+    };
+    assert_eq!(request(VmCtl::Pause), Ok(()));
+    assert!(vmm.lock().unwrap().paused);
+    assert_eq!(request(VmCtl::Resume), Ok(()));
+    assert!(!vmm.lock().unwrap().paused);
+
+    let result = request(VmCtl::Pause);
+    assert!(matches!(result, Err(WaitError::Failed(_))), "{result:?}");
+    assert!(!vmm.lock().unwrap().paused);
 }
