@@ -901,6 +901,21 @@ typedef void (*krun_vmm_builder_add_smbios_oem_string_fn)(KrunVmmBuilder handle,
 void krun_vmm_builder_shutdown_support(KrunVmmBuilder handle, bool enabled);
 typedef void (*krun_vmm_builder_shutdown_support_fn)(KrunVmmBuilder handle, bool enabled);
 
+/**
+ * Share a ring of `bytes`, rounded up to the host's page size, with the guest kernel.
+ *
+ * The ring is a region of zeroed memory outside the guest's RAM. The guest kernel writes
+ * reports into it, and the host reads them at [`Vmm::ravine_ring_address`] without an exit.
+ * On aarch64, a `ravine,ring` device tree node describes it. On x86_64 Linux,
+ * `ravine.ring=0x<address>,0x<bytes>` on the kernel command line does, and the guest's
+ * memory map reserves it.
+ *
+ * The guest has no ring by default, nor with 0 `bytes`. On other platforms, and for TEE and
+ * Nitro guests, [`VmmBuilder::build`] fails if one is set.
+ */
+void krun_vmm_builder_ravine_ring(KrunVmmBuilder handle, size_t bytes);
+typedef void (*krun_vmm_builder_ravine_ring_fn)(KrunVmmBuilder handle, size_t bytes);
+
 KrunVmm krun_vmm_builder_build(KrunVmmBuilder handle /* consumed, also on failure */, KrunError* err_out);
 typedef KrunVmm (*krun_vmm_builder_build_fn)(KrunVmmBuilder handle /* consumed, also on failure */, KrunError* err_out);
 
@@ -919,6 +934,20 @@ typedef void (*krun_vmm_builder_destroy_fn)(KrunVmmBuilder handle);
  */
 KrunVmmHandle krun_vmm_handle(KrunVmm handle, KrunError* err_out);
 typedef KrunVmmHandle (*krun_vmm_handle_fn)(KrunVmm handle, KrunError* err_out);
+
+/**
+ * The address in this process of the ring set with [`VmmBuilder::ravine_ring`], or 0 if the
+ * VM has none.
+ *
+ * The ring stays mapped for as long as the VM exists. The guest can write to it at any time,
+ * so read it with atomic operations, and check what it holds before using it.
+ */
+uint64_t krun_vmm_ravine_ring_address(KrunVmm handle);
+typedef uint64_t (*krun_vmm_ravine_ring_address_fn)(KrunVmm handle);
+
+/** The size in bytes of the ring set with [`VmmBuilder::ravine_ring`], or 0 if the VM has none. */
+uint64_t krun_vmm_ravine_ring_size(KrunVmm handle);
+typedef uint64_t (*krun_vmm_ravine_ring_size_fn)(KrunVmm handle);
 
 /**
  * Run the VM. This method returns a [`StartError`] only if the VM fails

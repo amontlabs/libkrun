@@ -78,6 +78,7 @@ pub fn arch_memory_regions(
         firmware_addr: FIRMWARE_START,
         #[cfg(target_os = "macos")]
         ipa_size: 0,
+        ravine_ring: None,
     };
     let regions = if let Some(firmware_size) = firmware_size {
         vec![

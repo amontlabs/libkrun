@@ -876,6 +876,7 @@ pub fn build_microvm(
         vm_resources.firmware_config.as_ref(),
         &fs_shm_sizes,
         gpu_shm_size,
+        vm_resources.ravine_ring_size,
         use_vhost_user,
         &payload,
         #[cfg(target_os = "macos")]
@@ -916,6 +917,12 @@ pub fn build_microvm(
         );
         kernel_cmdline = Cmdline::new(arch::CMDLINE_MAX_SIZE);
         kernel_cmdline.insert_str(cmdline).unwrap();
+    }
+
+    // x86_64 guests have no device tree to find the ring in.
+    #[cfg(target_arch = "x86_64")]
+    if let Some((addr, size)) = arch_memory_info.ravine_ring {
+        kernel_cmdline.insert_str(ravine_ring_param(addr, size))?;
     }
 
     // Write the TD-Shim initrd trampoline and firmware sections into guest memory
@@ -2169,6 +2176,12 @@ fn map_ram_in_blocks(
     }
 }
 
+/// The kernel parameter that tells an x86_64 guest where its ring is.
+#[cfg(target_arch = "x86_64")]
+fn ravine_ring_param(addr: u64, size: u64) -> String {
+    format!("ravine.ring={addr:#x},{size:#x}")
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn create_guest_memory(
     mem_size: usize,
@@ -2182,6 +2195,7 @@ pub fn create_guest_memory(
     firmware_config: Option<&crate::vmm::vmm_config::firmware::FirmwareConfig>,
     fs_shm_sizes: &[Option<usize>],
     gpu_shm_size: Option<usize>,
+    ravine_ring_size: Option<usize>,
     use_vhost_user: bool,
     payload: &Payload,
     #[cfg(target_os = "macos")] ram_in_blocks: bool,
@@ -2274,6 +2288,17 @@ pub fn create_guest_memory(
     }
     #[cfg(not(any(feature = "gpu", feature = "vhost-user")))]
     let _ = gpu_shm_size;
+    if let Some(size) = ravine_ring_size {
+        shm_manager
+            .create_ravine_ring_region(size)
+            .map_err(StartMicrovmError::ShmCreate)?;
+    }
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    {
+        arch_mem_info.ravine_ring = shm_manager
+            .ravine_ring_region()
+            .map(|region| (region.start_addr().raw_value(), region.len()));
+    }
 
     let _ = use_vhost_user;
 
@@ -2987,6 +3012,7 @@ pub mod tests {
             None,
             &[],
             None,
+            None,
             false,
             &Payload::Empty,
             #[cfg(target_os = "macos")]
@@ -3007,6 +3033,7 @@ pub mod tests {
             None,
             &[Some(1), None, Some(1)],
             Some(1),
+            Some(1),
             false,
             &Payload::Empty,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -3025,6 +3052,7 @@ pub mod tests {
         let regions = fs_regions.into_iter();
         #[cfg(feature = "gpu")]
         let regions = regions.chain([shm.gpu_region().unwrap()]);
+        let regions = regions.chain([shm.ravine_ring_region().unwrap()]);
         for (index, region) in regions.enumerate() {
             let start = GuestAddress(info.shm_start_addr + (index * info.page_size) as u64);
             assert_eq!(region.start_addr(), start);
@@ -3039,11 +3067,70 @@ pub mod tests {
     }
 
     #[test]
+    #[cfg(all(
+        not(any(feature = "tee", feature = "aws-nitro")),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    fn ravine_ring_is_page_aligned_and_after_ram() {
+        let create = |size| {
+            create_guest_memory(
+                64,
+                None,
+                None,
+                &[],
+                None,
+                size,
+                false,
+                &Payload::Empty,
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                false,
+            )
+        };
+        let page_size = create(None).unwrap().1.page_size;
+        for (size, rounded) in [
+            (1, page_size),
+            (page_size, page_size),
+            (4 * 1024 * 1024 + 1, 4 * 1024 * 1024 + page_size),
+        ] {
+            let (ram, info, shm, _) = create(Some(size)).unwrap();
+            let (addr, len) = info.ravine_ring.unwrap();
+            assert_eq!(len, rounded as u64);
+            assert!(addr.is_multiple_of(page_size as u64));
+            assert!(addr >= info.ram_last_addr);
+            assert_eq!(info.guest_last_addr, addr + len - 1);
+            assert!(ram.get_slice(GuestAddress(addr), 1).is_err());
+
+            let region = shm.ravine_ring_region().unwrap();
+            assert!((region.as_ptr() as usize).is_multiple_of(page_size));
+            let physical_memory = shm.hypervisor_memory(&ram).unwrap();
+            let mapped = physical_memory
+                .get_slice(GuestAddress(addr), rounded)
+                .unwrap();
+            assert_eq!(mapped.ptr_guard().as_ptr(), region.as_ptr().cast_const());
+        }
+
+        assert!(create(None).unwrap().1.ravine_ring.is_none());
+        assert!(matches!(
+            create(Some(usize::MAX)),
+            Err(StartMicrovmError::ShmCreate(_))
+        ));
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn ravine_ring_param_is_hexadecimal() {
+        assert_eq!(
+            ravine_ring_param(0x1_0000_0000, 0x40_8000),
+            "ravine.ring=0x100000000,0x408000"
+        );
+    }
+
+    #[test]
     #[cfg(all(target_os = "linux", not(feature = "tee")))]
     fn test_create_guest_memory_advises_huge_pages_only_when_asked() {
         for thp in [true, false] {
             let (guest_memory, _info, _shm_manager, _payload_config) =
-                create_guest_memory(64, None, None, &[], None, false, &Payload::Empty, thp)
+                create_guest_memory(64, None, None, &[], None, None, false, &Payload::Empty, thp)
                     .unwrap();
             let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
             for region in guest_memory.iter() {
@@ -3091,6 +3178,7 @@ pub mod tests {
                 None,
                 &[],
                 None,
+                None,
                 false,
                 &Payload::Empty,
                 ram_in_blocks,
@@ -3109,8 +3197,18 @@ pub mod tests {
     #[test]
     #[cfg(target_os = "macos")]
     fn test_ram_that_cant_be_mapped_in_blocks_is_reported() {
-        let (guest_memory, info, _shm_manager, _payload_config) =
-            create_guest_memory(64, None, None, &[], None, false, &Payload::Empty, false).unwrap();
+        let (guest_memory, info, _shm_manager, _payload_config) = create_guest_memory(
+            64,
+            None,
+            None,
+            &[],
+            None,
+            None,
+            false,
+            &Payload::Empty,
+            false,
+        )
+        .unwrap();
 
         let mut asked = None;
         let in_blocks = map_ram_in_blocks(&guest_memory, &info, |_, ram| {

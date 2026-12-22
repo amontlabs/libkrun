@@ -23,6 +23,7 @@ use polly::event_manager::EventManager;
 use utils::eventfd::{EFD_NONBLOCK, EventFd};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use utils::pollable_channel::{PollableChannelReciever, PollableChannelSender};
+use vm_memory::{GuestMemoryRegion, GuestRegionMmap};
 
 use super::device_builders::DeviceManager;
 use super::error::{ConfigurationError, StartError, VmControlError};
@@ -60,6 +61,18 @@ fn has_shutdown_device(shutdown_support: bool, acpi: bool) -> bool {
     SHUTDOWN_SUPPORTED && shutdown_support && (acpi || cfg!(not(target_arch = "x86_64")))
 }
 
+/// Whether a guest can learn about the ring set with [`VmmBuilder::ravine_ring`].
+const RAVINE_RING_SUPPORTED: bool = cfg!(all(
+    any(
+        all(
+            target_arch = "aarch64",
+            any(target_os = "macos", target_os = "linux")
+        ),
+        all(target_arch = "x86_64", target_os = "linux"),
+    ),
+    not(any(feature = "tee", feature = "aws-nitro"))
+));
+
 /// Builder for a VM.
 ///
 /// `'vmm` is the VM's runtime lifetime. Every borrowed resource passed to the
@@ -83,6 +96,7 @@ pub struct VmmBuilder<'vmm> {
     acpi: bool,
     smbios_oem_strings: Vec<String>,
     shutdown_support: bool,
+    ravine_ring_size: Option<usize>,
 }
 
 #[cfg_attr(feature = "ffi", ffier::export(invariant('vmm)))]
@@ -286,6 +300,22 @@ impl<'vmm> VmmBuilder<'vmm> {
     #[cfg_attr(feature = "ffi", ffier(returns_self))]
     pub fn shutdown_support(&mut self, enabled: bool) -> &mut Self {
         self.shutdown_support = enabled;
+        self
+    }
+
+    /// Share a ring of `bytes`, rounded up to the host's page size, with the guest kernel.
+    ///
+    /// The ring is a region of zeroed memory outside the guest's RAM. The guest kernel writes
+    /// reports into it, and the host reads them at [`Vmm::ravine_ring_address`] without an exit.
+    /// On aarch64, a `ravine,ring` device tree node describes it. On x86_64 Linux,
+    /// `ravine.ring=0x<address>,0x<bytes>` on the kernel command line does, and the guest's
+    /// memory map reserves it.
+    ///
+    /// The guest has no ring by default, nor with 0 `bytes`. On other platforms, and for TEE and
+    /// Nitro guests, [`VmmBuilder::build`] fails if one is set.
+    #[cfg_attr(feature = "ffi", ffier(returns_self))]
+    pub fn ravine_ring(&mut self, bytes: usize) -> &mut Self {
+        self.ravine_ring_size = (bytes > 0).then_some(bytes);
         self
     }
 
@@ -555,6 +585,19 @@ impl VmmHandle {
     }
 }
 
+impl Vmm<'_> {
+    fn ravine_ring_region(&self) -> Option<Arc<GuestRegionMmap>> {
+        match &self.inner {
+            VmmInner::Vmm { vmm, .. } => {
+                let vmm = vmm.lock().unwrap();
+                vmm.shm_manager.ravine_ring_region().cloned()
+            }
+            #[cfg(feature = "aws-nitro")]
+            VmmInner::Nitro(_) => None,
+        }
+    }
+}
+
 #[cfg_attr(feature = "ffi", ffier::export(covariant('vmm)))]
 impl<'vmm> Vmm<'vmm> {
     /// Obtain a thread-safe handle to the inner VMM.
@@ -586,6 +629,21 @@ impl<'vmm> Vmm<'vmm> {
                 "a Nitro enclave has no VMM handle",
             )),
         }
+    }
+
+    /// The address in this process of the ring set with [`VmmBuilder::ravine_ring`], or 0 if the
+    /// VM has none.
+    ///
+    /// The ring stays mapped for as long as the VM exists. The guest can write to it at any time,
+    /// so read it with atomic operations, and check what it holds before using it.
+    pub fn ravine_ring_address(&self) -> u64 {
+        self.ravine_ring_region()
+            .map_or(0, |region| region.as_ptr() as u64)
+    }
+
+    /// The size in bytes of the ring set with [`VmmBuilder::ravine_ring`], or 0 if the VM has none.
+    pub fn ravine_ring_size(&self) -> u64 {
+        self.ravine_ring_region().map_or(0, |region| region.len())
     }
 
     /// Run the VM. This method returns a [`StartError`] only if the VM fails
@@ -697,6 +755,13 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, ConfigurationError> 
     let ram_mib = builder_cfg
         .ram_mib
         .ok_or_else(|| ConfigurationError::invalid_arg("ram_mib", "the RAM size is not set"))?;
+    if builder_cfg.ravine_ring_size.is_some() && !RAVINE_RING_SUPPORTED {
+        return Err(ConfigurationError::invalid_arg(
+            "ravine_ring",
+            "a shared ring is only available on aarch64 and x86_64 Linux and on aarch64 macOS, \
+             except for TEE and Nitro guests",
+        ));
+    }
     let payload = builder_cfg
         .payload
         .ok_or_else(|| ConfigurationError::invalid_arg("payload", "no payload is set"))?;
@@ -800,6 +865,7 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, ConfigurationError> 
     #[cfg(not(target_os = "linux"))]
     let _ = builder_cfg.transparent_huge_pages;
     vm_resources.acpi_enabled = builder_cfg.acpi;
+    vm_resources.ravine_ring_size = builder_cfg.ravine_ring_size;
     if !builder_cfg.smbios_oem_strings.is_empty() {
         vm_resources.smbios_oem_strings = Some(builder_cfg.smbios_oem_strings);
     }

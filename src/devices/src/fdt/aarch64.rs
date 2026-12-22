@@ -106,6 +106,9 @@ pub fn create_fdt<T: DeviceInfoForFDT + Clone + Debug>(
     create_clock_node(&mut fdt)?;
     create_psci_node(&mut fdt)?;
     create_devices_node(&mut fdt, device_info)?;
+    if let Some((addr, size)) = arch_memory_info.ravine_ring {
+        create_ravine_ring_node(&mut fdt, addr, size)?;
+    }
 
     // End Header node.
     fdt.end_node(root_node)?;
@@ -188,6 +191,14 @@ fn create_memory_node(
     fdt.property_string("device_type", "memory")?;
     fdt.property("reg", &mem_reg_prop)?;
     fdt.end_node(mem_node)?;
+    Ok(())
+}
+
+fn create_ravine_ring_node(fdt: &mut FdtWriter, addr: u64, size: u64) -> Result<()> {
+    let node = fdt.begin_node(&format!("ravine-ring@{addr:x}"))?;
+    fdt.property_string("compatible", "ravine,ring")?;
+    fdt.property("reg", &generate_prop64(&[addr, size]))?;
+    fdt.end_node(node)?;
     Ok(())
 }
 
@@ -463,6 +474,7 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+    use crate::legacy::DummyIrqChip;
 
     #[derive(Clone, Debug)]
     struct DummyDeviceInfo;
@@ -495,6 +507,11 @@ mod tests {
     }
 
     fn parse_chosen_properties(dtb: &[u8]) -> HashMap<String, Vec<u8>> {
+        parse_properties(dtb, "chosen")
+    }
+
+    /// The properties of `node`, a child of the root node.
+    fn parse_properties(dtb: &[u8], node: &str) -> HashMap<String, Vec<u8>> {
         const FDT_MAGIC: u32 = 0xd00d_feed;
         const FDT_BEGIN_NODE: u32 = 1;
         const FDT_END_NODE: u32 = 2;
@@ -529,14 +546,14 @@ mod tests {
                     let val = dtb[off..off + len].to_vec();
                     off += (len + 3) & !3;
 
-                    if path.len() == 2 && path[0].is_empty() && path[1] == "chosen" {
+                    if path.len() == 2 && path[0].is_empty() && path[1] == node {
                         let s_start = strings_off + nameoff;
                         let s_end = dtb[s_start..].iter().position(|&b| b == 0).unwrap();
                         let prop_name =
                             std::str::from_utf8(&dtb[s_start..s_start + s_end]).unwrap();
                         assert!(
                             props.insert(prop_name.to_string(), val).is_none(),
-                            "duplicate /chosen property: {prop_name}"
+                            "duplicate /{node} property: {prop_name}"
                         );
                     }
                 }
@@ -547,6 +564,30 @@ mod tests {
         }
 
         props
+    }
+
+    #[test]
+    fn ravine_ring_node_describes_the_ring() {
+        const RAM_SIZE: usize = 64 << 20;
+        let (mut info, regions) = arch::arch_memory_regions(RAM_SIZE, 0, None);
+        let mem = GuestMemoryMmap::from_ranges(&regions).unwrap();
+        let gic: IrqChip = DummyIrqChip::new().into();
+        let mut build = |ring| {
+            info.ravine_ring = ring;
+            create_fdt::<DummyDeviceInfo>(&mem, &info, vec![0], "", &[], &gic, &None).unwrap()
+        };
+
+        let ring = (0x1_0000_0000, 0x40_8000);
+        let props = parse_properties(&build(Some(ring)), "ravine-ring@100000000");
+        assert_eq!(props.len(), 2);
+        assert_eq!(props["compatible"], b"ravine,ring\0");
+        assert_eq!(
+            props["reg"],
+            [ring.0.to_be_bytes(), ring.1.to_be_bytes()].concat()
+        );
+
+        let dtb = build(None);
+        assert!(!dtb.windows(6).any(|name| name == b"ravine"));
     }
 
     #[test]

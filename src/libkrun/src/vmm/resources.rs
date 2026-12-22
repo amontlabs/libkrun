@@ -112,6 +112,8 @@ pub struct VmResources {
     pub tee_config: TeeConfig,
     /// SMBIOS OEM Strings
     pub smbios_oem_strings: Option<Vec<String>>,
+    /// The size of the ring that the guest kernel shares with the host.
+    pub ravine_ring_size: Option<usize>,
     /// Whether to enable nested virtualization.
     pub nested_enabled: bool,
     /// The process exit code when the guest resets instead of powering off.
@@ -275,6 +277,7 @@ mod tests {
             kernel_bundle: Default::default(),
             external_kernel: None,
             smbios_oem_strings: None,
+            ravine_ring_size: None,
             nested_enabled: false,
             reset_exit_code: None,
             invariant_tsc: false,
