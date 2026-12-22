@@ -1,7 +1,10 @@
 use log::Level;
 use std::io;
+use std::time::Instant;
 use utils::eventfd::EventFd;
 use vm_memory::{VolatileSlice, WriteVolatile};
+
+use crate::log_budget::LogBudget;
 
 #[cfg(unix)]
 mod unix;
@@ -50,28 +53,53 @@ impl PortTerminalProperties for PortTerminalPropertiesFixed {
     }
 }
 
-#[derive(Default)]
 pub struct PortOutputLog {
     buf: Vec<u8>,
+    budget: LogBudget,
 }
 
 impl PortOutputLog {
     const FORCE_FLUSH_TRESHOLD: usize = 512;
     const MAX_MESSAGE_LEN: usize = 1024;
     const LOG_TARGET: &'static str = "init_or_kernel";
+    // Large enough for a verbose boot, so that only a guest flooding its console hits it.
+    const BUDGET_BYTES: u32 = 1024 * 1024;
+    const BUDGET_BYTES_PER_SECOND: u32 = 16 * 1024;
+    // The logger's timestamp, level and target take up space even if the line is empty.
+    const RECORD_OVERHEAD: usize = 64;
+    // Leaves room for the longest count.
+    const MAX_NOTICE_LEN: usize = 64;
 
     fn new() -> Self {
-        Self::default()
+        Self {
+            buf: Vec::new(),
+            budget: LogBudget::new(
+                Self::BUDGET_BYTES,
+                Self::BUDGET_BYTES_PER_SECOND,
+                (Self::RECORD_OVERHEAD + Self::MAX_NOTICE_LEN) as u32,
+                Instant::now(),
+            ),
+        }
     }
 
-    fn flush(&mut self, mut log: impl FnMut(&str)) {
+    fn flush(&mut self, now: Instant, mut log: impl FnMut(&str)) {
+        let budget = &mut self.budget;
+        let mut log_within_budget = |message: &str| {
+            if let Some(suppressed) = budget.spend(Self::RECORD_OVERHEAD + message.len(), now) {
+                if suppressed > 0 {
+                    log(&format!("[{suppressed} console messages suppressed]"));
+                }
+                log(message);
+            }
+        };
+
         let mut start = 0;
         for (i, ch) in self.buf.iter().enumerate() {
             if *ch == b'\n' {
                 let line = &self.buf[start..i];
                 // The guest's tty layer ends lines with CR LF.
                 let line = line.strip_suffix(b"\r").unwrap_or(line);
-                log_line("", line, &mut log);
+                log_line("", line, &mut log_within_budget);
                 start = i + 1;
             }
         }
@@ -79,7 +107,11 @@ impl PortOutputLog {
         // Make sure to not grow the internal buffer forever!
         if self.buf.len() > Self::FORCE_FLUSH_TRESHOLD {
             let end = self.buf.len() - incomplete_char_len(&self.buf);
-            log_line("[missing newline]", &self.buf[..end], &mut log);
+            log_line(
+                "[missing newline]",
+                &self.buf[..end],
+                &mut log_within_budget,
+            );
             self.buf.drain(..end);
         }
     }
@@ -127,7 +159,10 @@ fn log_line(prefix: &str, line: &[u8], log: &mut impl FnMut(&str)) {
 impl PortOutput for PortOutputLog {
     fn write_volatile(&mut self, buf: &VolatileSlice) -> Result<usize, io::Error> {
         self.buf.write_volatile(buf).map_err(io::Error::other)?;
-        self.flush(|message| log::log!(target: Self::LOG_TARGET, Level::Error, "{message}"));
+        self.flush(
+            Instant::now(),
+            |message| log::log!(target: Self::LOG_TARGET, Level::Error, "{message}"),
+        );
         Ok(buf.len())
     }
 
@@ -150,13 +185,19 @@ impl Default for PortInputEmpty {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
-    fn write(output: &mut PortOutputLog, data: &[u8]) -> Vec<String> {
+    fn write_at(output: &mut PortOutputLog, now: Instant, data: &[u8]) -> Vec<String> {
         let mut messages = Vec::new();
         output.buf.extend_from_slice(data);
-        output.flush(|message| messages.push(message.to_string()));
+        output.flush(now, |message| messages.push(message.to_string()));
         messages
+    }
+
+    fn write(output: &mut PortOutputLog, data: &[u8]) -> Vec<String> {
+        write_at(output, Instant::now(), data)
     }
 
     fn write_once(data: &[u8]) -> Vec<String> {
@@ -249,5 +290,48 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn flood_is_suppressed_until_the_budget_recovers() {
+        const LINE_COST: u32 = PortOutputLog::RECORD_OVERHEAD as u32 + 9;
+        let start = Instant::now();
+        let mut output = PortOutputLog::new();
+        output.budget = LogBudget::new(2 * LINE_COST, LINE_COST, 0, start);
+
+        assert_eq!(
+            write_at(&mut output, start, &b"123456789\n".repeat(5)),
+            ["123456789", "123456789"]
+        );
+        assert_eq!(
+            write_at(&mut output, start + Duration::from_secs(1), b"back\n"),
+            ["[3 console messages suppressed]", "back"]
+        );
+    }
+
+    #[test]
+    fn flood_of_empty_lines_stays_within_the_budget() {
+        const SECONDS: usize = 60;
+        const WRITES_PER_SECOND: usize = 10;
+        let mut output = PortOutputLog::new();
+        let start = Instant::now();
+        let flood = [b'\n'; 4096];
+
+        let mut records = 0;
+        let mut bytes = 0;
+        for i in 0..=SECONDS * WRITES_PER_SECOND {
+            let now = start + Duration::from_secs(1) * i as u32 / WRITES_PER_SECOND as u32;
+            for message in write_at(&mut output, now, &flood) {
+                records += 1;
+                bytes += PortOutputLog::RECORD_OVERHEAD + message.len();
+            }
+        }
+
+        let budget = PortOutputLog::BUDGET_BYTES as usize
+            + PortOutputLog::BUDGET_BYTES_PER_SECOND as usize * SECONDS;
+        assert!(bytes <= budget, "{bytes} > {budget}");
+        assert!(records <= budget / PortOutputLog::RECORD_OVERHEAD);
+        // The budget is spent rather than withheld.
+        assert!(bytes > budget * 9 / 10, "{bytes} of {budget}");
     }
 }
