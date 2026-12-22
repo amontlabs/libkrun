@@ -205,6 +205,7 @@ pub fn arch_memory_regions(
             .min(MMIO_MEM_START)
             .saturating_sub(initrd_size),
         firmware_addr,
+        ravine_ring: None,
     };
     (info, regions)
 }
@@ -278,6 +279,7 @@ pub fn arch_memory_regions(
         page_size,
         initrd_addr: layout::INITRD_SEV_START,
         firmware_addr: 0,
+        ravine_ring: None,
     };
     (info, regions)
 }
@@ -416,6 +418,9 @@ fn configure_pvh(
             );
         }
     }
+    if let Some((addr, size)) = arch_memory_info.ravine_ring {
+        add_memmap_entry(&mut memmap, addr, size, E820_RESERVED);
+    }
     let mut start_info = hvm_start_info {
         magic: XEN_HVM_START_MAGIC_VALUE,
         version: 1,
@@ -531,6 +536,10 @@ fn configure_64bit_boot(
                 E820_RAM,
             )?;
         }
+    }
+
+    if let Some((addr, size)) = arch_memory_info.ravine_ring {
+        add_e820_entry(&mut params.0, addr, size, E820_RESERVED)?;
     }
 
     let zero_page_addr = GuestAddress(layout::ZERO_PAGE_START);
@@ -733,6 +742,65 @@ mod tests {
             None,
         )
         .unwrap();
+    }
+
+    /// The address, size and type of each entry in the memory map of a guest with `mem_mib` MiB
+    /// of RAM.
+    #[cfg(not(feature = "tee"))]
+    fn memory_map(
+        mem_mib: usize,
+        ravine_ring: Option<(u64, u64)>,
+        pvh: bool,
+        acpi: bool,
+    ) -> Vec<(u64, u64, u32)> {
+        let (mut info, regions) = arch_memory_regions(mem_mib << 20, None, 0, 0, None);
+        info.ravine_ring = ravine_ring;
+        let gm = GuestMemoryMmap::from_ranges(&regions).unwrap();
+        let cmdline = GuestAddress(layout::CMDLINE_START);
+        configure_system(&gm, &info, cmdline, 1, &None, 1, pvh, acpi, &[], None, None).unwrap();
+
+        #[cfg(target_os = "linux")]
+        if pvh {
+            let start: hvm_start_info = gm.read_obj(GuestAddress(layout::PVH_INFO_START)).unwrap();
+            let mut entries =
+                vec![hvm_memmap_table_entry::default(); start.memmap_entries as usize];
+            for (i, entry) in entries.iter_mut().enumerate() {
+                let offset = (i * size_of::<hvm_memmap_table_entry>()) as u64;
+                *entry = gm
+                    .read_obj(GuestAddress(start.memmap_paddr + offset))
+                    .unwrap();
+            }
+            return entries.iter().map(|e| (e.addr, e.size, e.type_)).collect();
+        }
+        let params: BootParamsWrapper = gm.read_obj(GuestAddress(layout::ZERO_PAGE_START)).unwrap();
+        params.0.e820_map[..params.0.e820_entries as usize]
+            .iter()
+            .map(|e| (e.addr, e.size, e.type_))
+            .collect()
+    }
+
+    #[cfg(not(feature = "tee"))]
+    #[test]
+    fn memory_map_reserves_the_ravine_ring() {
+        // RAM that ends before the 32-bit gap, and after it.
+        for mem_mib in [128, 3330] {
+            let (info, _) = arch_memory_regions(mem_mib << 20, None, 0, 0, None);
+            let (addr, size) = (info.shm_start_addr, 0x40_8000);
+            for acpi in [false, true] {
+                for pvh in [false, cfg!(target_os = "linux")] {
+                    let mut expected = memory_map(mem_mib, None, pvh, acpi);
+                    let ram_end = expected
+                        .iter()
+                        .filter(|(_, _, type_)| *type_ == E820_RAM)
+                        .map(|(addr, size, _)| addr + size)
+                        .max();
+                    assert!(ram_end.unwrap() <= addr);
+
+                    expected.push((addr, size, E820_RESERVED));
+                    assert_eq!(memory_map(mem_mib, Some((addr, size)), pvh, acpi), expected);
+                }
+            }
+        }
     }
 
     #[cfg(feature = "tee")]

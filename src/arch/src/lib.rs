@@ -24,6 +24,9 @@ pub struct ArchMemoryInfo {
     pub firmware_addr: u64,
     #[cfg(target_os = "macos")]
     pub ipa_size: u32,
+    /// The guest address and size of the ring that the guest kernel shares with the host.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    pub ravine_ring: Option<(u64, u64)>,
 }
 
 /// Module for aarch64 related functionality.

@@ -22,6 +22,7 @@ pub struct ShmManager {
     page_size: usize,
     fs_regions: BTreeMap<usize, Arc<GuestRegionMmap>>,
     gpu_region: Option<Arc<GuestRegionMmap>>,
+    ravine_ring_region: Option<Arc<GuestRegionMmap>>,
     #[cfg(feature = "vhost-user")]
     vhost_user_regions: BTreeMap<usize, Arc<GuestRegionMmap>>,
 }
@@ -33,13 +34,18 @@ impl ShmManager {
             page_size: info.page_size,
             fs_regions: BTreeMap::new(),
             gpu_region: None,
+            ravine_ring_region: None,
             #[cfg(feature = "vhost-user")]
             vhost_user_regions: BTreeMap::new(),
         }
     }
 
     pub fn regions(&self) -> impl Iterator<Item = &Arc<GuestRegionMmap>> {
-        let regions = self.fs_regions.values().chain(&self.gpu_region);
+        let regions = self
+            .fs_regions
+            .values()
+            .chain(&self.gpu_region)
+            .chain(&self.ravine_ring_region);
         #[cfg(feature = "vhost-user")]
         let regions = regions.chain(self.vhost_user_regions.values());
         regions
@@ -62,6 +68,10 @@ impl ShmManager {
     #[cfg(any(feature = "gpu", feature = "vhost-user"))]
     pub fn gpu_region(&self) -> Option<&Arc<GuestRegionMmap>> {
         self.gpu_region.as_ref()
+    }
+
+    pub fn ravine_ring_region(&self) -> Option<&Arc<GuestRegionMmap>> {
+        self.ravine_ring_region.as_ref()
     }
 
     #[allow(unused)]
@@ -87,6 +97,11 @@ impl ShmManager {
             self.gpu_region = Some(self.create_region(size)?);
             Ok(())
         }
+    }
+
+    pub fn create_ravine_ring_region(&mut self, size: usize) -> Result<(), Error> {
+        self.ravine_ring_region = Some(self.create_region(size)?);
+        Ok(())
     }
 
     #[cfg(not(feature = "tee"))]

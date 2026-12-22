@@ -2346,6 +2346,35 @@
           "ffi_name": "krun_vmm_builder_shutdown_support"
         },
         {
+          "name": "ravine_ring",
+          "doc": [
+            " Share a ring of `bytes`, rounded up to the host's page size, with the guest kernel.",
+            "",
+            " The ring is a region of zeroed memory outside the guest's RAM. The guest kernel writes",
+            " reports into it, and the host reads them at [`Vmm::ravine_ring_address`] without an exit.",
+            " On aarch64, a `ravine,ring` device tree node describes it. On x86_64 Linux,",
+            " `ravine.ring=0x<address>,0x<bytes>` on the kernel command line does, and the guest's",
+            " memory map reserves it.",
+            "",
+            " The guest has no ring by default, nor with 0 `bytes`. On other platforms, and for TEE and",
+            " Nitro guests, [`VmmBuilder::build`] fails if one is set."
+          ],
+          "receiver": "mut",
+          "params": [
+            {
+              "name": "bytes",
+              "param_kind": "regular",
+              "type": "usize"
+            }
+          ],
+          "ret": {
+            "return_kind": "value",
+            "type": "Self",
+            "ref_kind": "mut"
+          },
+          "ffi_name": "krun_vmm_builder_ravine_ring"
+        },
+        {
           "name": "build",
           "receiver": "value",
           "params": [],
@@ -2387,6 +2416,36 @@
             "c_convention": "handle_or_null"
           },
           "ffi_name": "krun_vmm_handle"
+        },
+        {
+          "name": "ravine_ring_address",
+          "doc": [
+            " The address in this process of the ring set with [`VmmBuilder::ravine_ring`], or 0 if the",
+            " VM has none.",
+            "",
+            " The ring stays mapped for as long as the VM exists. The guest can write to it at any time,",
+            " so read it with atomic operations, and check what it holds before using it."
+          ],
+          "receiver": "ref",
+          "params": [],
+          "ret": {
+            "return_kind": "value",
+            "type": "u64"
+          },
+          "ffi_name": "krun_vmm_ravine_ring_address"
+        },
+        {
+          "name": "ravine_ring_size",
+          "doc": [
+            " The size in bytes of the ring set with [`VmmBuilder::ravine_ring`], or 0 if the VM has none."
+          ],
+          "receiver": "ref",
+          "params": [],
+          "ret": {
+            "return_kind": "value",
+            "type": "u64"
+          },
+          "ffi_name": "krun_vmm_ravine_ring_size"
         },
         {
           "name": "run_and_exit",
