@@ -781,7 +781,7 @@ fn measure_qboot_regions(
 pub fn build_microvm(
     vm_resources: &super::resources::VmResources,
     event_manager: &mut EventManager,
-    _shutdown_efd: Option<EventFd>,
+    #[allow(unused_variables)] shutdown_efd: Option<EventFd>,
     _sender: Sender<WorkerMessage>,
     device_manager: Box<dyn crate::api::device_builders::DeviceManager<'_> + '_>,
 ) -> std::result::Result<Arc<Mutex<Vmm>>, StartMicrovmError> {
@@ -1236,7 +1236,7 @@ pub fn build_microvm(
     // and is architectural specific.
     #[allow(unused_mut)]
     let mut mmio_device_manager =
-        MMIODeviceManager::new(&mut (arch::MMIO_MEM_START.clone()), irq_allocator);
+        MMIODeviceManager::new(&mut (arch::MMIO_MEM_START.clone()), irq_allocator.clone());
 
     #[cfg(all(
         target_arch = "x86_64",
@@ -1252,6 +1252,9 @@ pub fn build_microvm(
         let cpu_count = vm_resources.vm_config().vcpu_count.unwrap();
         Arc::new(VcpuList::new(cpu_count as u64))
     };
+
+    #[allow(unused_mut)]
+    let mut power_button_gsi = None;
 
     let vcpus;
     let intc: IrqChip;
@@ -1276,6 +1279,10 @@ pub fn build_microvm(
             &mut mmio_device_manager,
             Some(intc.clone()),
         )?;
+
+        if let Some(shutdown_efd) = &shutdown_efd {
+            power_button_gsi = Some(attach_power_button(&vm, &irq_allocator, shutdown_efd)?);
+        }
 
         let kernel_boot = vm_resources.firmware_config.is_none() && !cfg!(feature = "tee");
 
@@ -1406,7 +1413,7 @@ pub fn build_microvm(
             intc.clone(),
             serial_devices,
             event_manager,
-            _shutdown_efd,
+            shutdown_efd,
         )?;
     }
 
@@ -1608,6 +1615,7 @@ pub fn build_microvm(
         &vm_resources.smbios_oem_strings,
         vm_resources.acpi_enabled,
         &virtio_mmio_devices,
+        power_button_gsi,
         payload_config.pvh,
         #[cfg(target_arch = "riscv64")]
         &riscv_isa_info,
@@ -2548,6 +2556,26 @@ fn attach_legacy_devices(
     register_irqfd_evt!(com_evt_4, 3);
     register_irqfd_evt!(kbd_evt, 1);
     Ok(())
+}
+
+/// Make each write to `power_button` raise an interrupt line of its own, and return that line.
+///
+/// KVM drops the line when the eventfd is closed, so the caller has to keep it open.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+fn attach_power_button(
+    vm: &Vm,
+    irq_allocator: &IrqAllocator,
+    power_button: &EventFd,
+) -> std::result::Result<u32, StartMicrovmError> {
+    let gsi = irq_allocator
+        .alloc()
+        .map_err(|e| Error::RegisterMMIODevice(e.into()))
+        .map_err(StartMicrovmError::Internal)?;
+    vm.fd()
+        .register_irqfd(power_button, gsi)
+        .map_err(|e| Error::EventFd(io::Error::from_raw_os_error(e.errno())))
+        .map_err(StartMicrovmError::Internal)?;
+    Ok(gsi)
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
