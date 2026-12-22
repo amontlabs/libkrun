@@ -1,0 +1,193 @@
+name: Ravine Release
+
+# Publishes prebuilt libkrun shared libraries for Ravine (darwin-arm64 and linux-x86_64),
+# the generated C header, and SHA256SUMS whenever a `ravine-v*` tag is pushed.
+# This file lives only on the `ravine` branch and is excluded from upstream `pr/*` branches.
+on:
+  push:
+    tags:
+      - 'ravine-v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ravine-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-darwin-arm64:
+    name: Build and test libkrun (darwin-arm64)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify host architecture and Rust toolchain
+        id: toolchain
+        run: |
+          test "$(uname -m)" = "arm64"
+          rustc --version
+          cargo --version
+          rustc_hash=$(rustc --version | shasum -a 256 | awk '{print substr($1, 1, 12)}')
+          echo "rustc_hash=$rustc_hash" >> "$GITHUB_OUTPUT"
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ravine-libkrun-darwin-arm64-${{ steps.toolchain.outputs.rustc_hash }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ravine-libkrun-darwin-arm64-${{ steps.toolchain.outputs.rustc_hash }}-
+            ravine-libkrun-darwin-arm64-
+      - name: Run non-hypervisor crate tests
+        run: |
+          cargo test --locked -p krun-utils
+          cargo test --locked -p krun-arch
+          cargo test --locked -p krun-devices --features blk,net
+      - name: Build release libkrun.dylib
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          cargo build --locked --release -p libkrun --features blk,net,ffi
+          cp target/release/libkrun.dylib "$RUNNER_TEMP/out/libkrun-darwin-arm64.dylib"
+          chmod 0755 "$RUNNER_TEMP/out/libkrun-darwin-arm64.dylib"
+          install_name_tool -id @executable_path/../Frameworks/libkrun.dylib \
+            "$RUNNER_TEMP/out/libkrun-darwin-arm64.dylib"
+          codesign --force --sign - "$RUNNER_TEMP/out/libkrun-darwin-arm64.dylib"
+          for sym in \
+            _krun_vmm_run_and_exit \
+            _krun_vmm_handle_pause_wait \
+            _krun_vmm_handle_resume_wait \
+            _krun_vmm_builder_ravine_ring \
+            _krun_vmm_ravine_ring_address \
+            _krun_vmm_ravine_ring_size \
+            _krun_block_device_set_write_hook \
+            _krun_block_device_set_written_hook \
+            _krun_block_device_set_done_hook; do
+            nm -gU "$RUNNER_TEMP/out/libkrun-darwin-arm64.dylib" | grep -q " ${sym}$"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: libkrun-darwin-arm64
+          path: ${{ runner.temp }}/out/libkrun-darwin-arm64.dylib
+          if-no-files-found: error
+          retention-days: 7
+
+  build-linux-x86_64:
+    name: Build and test libkrun (linux-x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify host architecture and Rust toolchain
+        id: toolchain
+        run: |
+          test "$(uname -s)" = "Linux"
+          test "$(uname -m)" = "x86_64"
+          rustc --version
+          cargo --version
+          rustc_hash=$(rustc --version | sha256sum | awk '{print substr($1, 1, 12)}')
+          echo "rustc_hash=$rustc_hash" >> "$GITHUB_OUTPUT"
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ravine-libkrun-linux-x86_64-${{ steps.toolchain.outputs.rustc_hash }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ravine-libkrun-linux-x86_64-${{ steps.toolchain.outputs.rustc_hash }}-
+            ravine-libkrun-linux-x86_64-
+      - name: Run crate tests
+        run: |
+          if [ -e /dev/kvm ]; then
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+            sudo udevadm control --reload-rules
+            sudo udevadm trigger --name-match=kvm
+            sudo chmod 0666 /dev/kvm
+          fi
+          cargo test --locked -p krun-utils
+          cargo test --locked -p krun-arch
+          cargo test --locked -p krun-devices --features blk,net
+      - name: Build release libkrun.so
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          cargo build --locked --release -p libkrun --features blk,net,ffi
+          cp target/release/libkrun.so "$RUNNER_TEMP/out/libkrun-linux-x86_64.so"
+          chmod 0755 "$RUNNER_TEMP/out/libkrun-linux-x86_64.so"
+          file "$RUNNER_TEMP/out/libkrun-linux-x86_64.so" | tee /dev/stderr | grep -q 'ELF 64-bit LSB shared object, x86-64'
+          for sym in \
+            krun_vmm_run_and_exit \
+            krun_vmm_handle_pause_wait \
+            krun_vmm_handle_resume_wait \
+            krun_vmm_builder_ravine_ring \
+            krun_vmm_ravine_ring_address \
+            krun_vmm_ravine_ring_size \
+            krun_block_device_set_write_hook \
+            krun_block_device_set_written_hook \
+            krun_block_device_set_done_hook; do
+            nm -D --defined-only "$RUNNER_TEMP/out/libkrun-linux-x86_64.so" | grep -q " ${sym}$"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: libkrun-linux-x86_64
+          path: ${{ runner.temp }}/out/libkrun-linux-x86_64.so
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish Ravine libkrun release
+    needs: [build-darwin-arm64, build-linux-x86_64]
+    if: startsWith(github.ref, 'refs/tags/ravine-v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: libkrun-darwin-arm64
+          path: ${{ runner.temp }}/release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: libkrun-linux-x86_64
+          path: ${{ runner.temp }}/release
+      - name: Copy header and generate SHA256SUMS
+        run: |
+          cp include/libkrun.h "$RUNNER_TEMP/release/libkrun.h"
+          (
+            cd "$RUNNER_TEMP/release"
+            sha256sum libkrun-darwin-arm64.dylib libkrun-linux-x86_64.so libkrun.h > SHA256SUMS
+          )
+          cat "$RUNNER_TEMP/release/SHA256SUMS"
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; tag a new ravine-v<upstream>-r<N> instead of overwriting pinned artifacts." >&2
+            exit 1
+          fi
+          gh release create "$TAG" \
+            --target "$SHA" \
+            --title "$TAG" \
+            --notes "Prebuilt Ravine fork of libkrun (\`${SHA}\`) for \`darwin-arm64\` and \`linux-x86_64\`, with \`libkrun.h\` and \`SHA256SUMS\`. See \`RAVINE.md\` for the full change ledger. Consume in \`amontlabs/ravine\` with \`vm/libkrun/bump.sh $TAG\`." \
+            "$RUNNER_TEMP/release/libkrun-darwin-arm64.dylib" \
+            "$RUNNER_TEMP/release/libkrun-linux-x86_64.so" \
+            "$RUNNER_TEMP/release/libkrun.h" \
+            "$RUNNER_TEMP/release/SHA256SUMS"
