@@ -326,3 +326,63 @@ fn unixstream_partial_write_preserves_frame_boundaries() {
     assert_eq!(t.tx.used.idx.get(), 2);
     assert!(!t.worker.backend.has_unfinished_write());
 }
+
+/// Let the worker send `frames` over `backend`, and check that it completes them all.
+fn send_frames(backend: Box<dyn NetBackend + Send>, frames: [Vec<u8>; 2]) {
+    let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x30000)]).unwrap();
+    let mut t = TestWorker::with_frames(&mem, false, frames);
+    t.worker.backend = backend;
+    t.worker.process_tx_loop();
+    assert_eq!(t.tx.used.idx.get(), 2);
+    for i in 0..2 {
+        let used = t.tx.used.ring[i].get();
+        assert_eq!((used.id, used.len), (i as u32, 0));
+    }
+    assert_eq!(t.interrupts.0.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn frames_without_a_payload_are_dropped_and_the_next_one_is_sent() {
+    use std::io::Read;
+    use std::os::unix::net::{UnixDatagram, UnixStream};
+
+    for len in [0, 1, VNET_HDR_LEN - 1, VNET_HDR_LEN] {
+        let malformed = vec![0x11; len];
+        let mut valid = vec![0; VNET_HDR_LEN];
+        valid.push(0x22);
+        let mut buf = [0; 64];
+
+        for vnet_hdr in [false, true] {
+            let (socket, peer) = UnixDatagram::pair().unwrap();
+            peer.set_nonblocking(true).unwrap();
+            let backend = Unixgram::new(socket.into()).with_vnet_hdr(vnet_hdr);
+            send_frames(Box::new(backend), [malformed.clone(), valid.clone()]);
+            let sent = if vnet_hdr { &valid[..] } else { &[0x22] };
+            let mut received = Vec::new();
+            while let Ok(n) = peer.recv(&mut buf) {
+                received.push(buf[..n].to_vec());
+            }
+            assert_eq!(received, [sent], "{len}-byte frame before");
+        }
+
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        let backend = Unixstream::new(socket.into());
+        send_frames(Box::new(backend), [malformed, valid]);
+        let mut received = Vec::new();
+        peer.read_to_end(&mut received).unwrap();
+        assert_eq!(received, [0, 0, 0, 1, 0x22], "{len}-byte frame before");
+    }
+}
+
+#[test]
+fn a_chain_the_device_cannot_read_is_dropped() {
+    let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x30000)]).unwrap();
+    let mut t = TestWorker::new(&mem, false);
+    t.tx.dtable[0].addr.set(0x30000);
+    t.backend.lock().unwrap().writes.push_back(Ok(()));
+
+    t.worker.process_tx_loop();
+
+    assert_eq!(t.backend.lock().unwrap().completed, [t.frames[1].clone()]);
+    assert_eq!(t.tx.used.idx.get(), 2);
+}

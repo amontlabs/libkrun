@@ -367,11 +367,20 @@ impl NetWorker {
                         read_count += limit - read_count;
                     }
                     Err(e) => {
-                        log::error!("Failed to read slice: {e:?}");
+                        log::debug!("Failed to read slice: {e:?}");
                         read_count = 0;
                         break;
                     }
                 }
+            }
+
+            if read_count <= VNET_HDR_LEN {
+                log::debug!("dropping a malformed {read_count}-byte frame from the guest");
+                tx_queue
+                    .add_used(&self.mem, head_index, 0)
+                    .map_err(TxError::QueueError)?;
+                raise_irq = true;
+                continue;
             }
 
             self.tx_frame_len = read_count;
