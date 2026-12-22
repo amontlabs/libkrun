@@ -107,8 +107,14 @@ jobs:
           restore-keys: |
             ravine-libkrun-linux-x86_64-${{ steps.toolchain.outputs.rustc_hash }}-
             ravine-libkrun-linux-x86_64-
-      - name: Run non-KVM crate tests
+      - name: Run crate tests
         run: |
+          if [ -e /dev/kvm ]; then
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+            sudo udevadm control --reload-rules
+            sudo udevadm trigger --name-match=kvm
+            sudo chmod 0666 /dev/kvm
+          fi
           cargo test --locked -p krun-utils
           cargo test --locked -p krun-arch
           cargo test --locked -p krun-devices --features blk,net
@@ -166,7 +172,7 @@ jobs:
             sha256sum libkrun-darwin-arm64.dylib libkrun-linux-x86_64.so libkrun.h > SHA256SUMS
           )
           cat "$RUNNER_TEMP/release/SHA256SUMS"
-      - name: Create or update GitHub Release
+      - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -174,17 +180,14 @@ jobs:
           SHA: ${{ github.sha }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" --clobber \
-              "$RUNNER_TEMP/release/libkrun-darwin-arm64.dylib" \
-              "$RUNNER_TEMP/release/libkrun-linux-x86_64.so" \
-              "$RUNNER_TEMP/release/libkrun.h" \
-              "$RUNNER_TEMP/release/SHA256SUMS"
-          else
-            gh release create "$TAG" \
-              --title "$TAG" \
-              --notes "Prebuilt Ravine fork of libkrun (\`${SHA}\`) for \`darwin-arm64\` and \`linux-x86_64\`, with \`libkrun.h\` and \`SHA256SUMS\`. See \`RAVINE.md\` for the full change ledger. Consume in \`amontlabs/ravine\` with \`vm/libkrun/bump.sh $TAG\`." \
-              "$RUNNER_TEMP/release/libkrun-darwin-arm64.dylib" \
-              "$RUNNER_TEMP/release/libkrun-linux-x86_64.so" \
-              "$RUNNER_TEMP/release/libkrun.h" \
-              "$RUNNER_TEMP/release/SHA256SUMS"
+            echo "Release $TAG already exists; tag a new ravine-v<upstream>-r<N> instead of overwriting pinned artifacts." >&2
+            exit 1
           fi
+          gh release create "$TAG" \
+            --target "$SHA" \
+            --title "$TAG" \
+            --notes "Prebuilt Ravine fork of libkrun (\`${SHA}\`) for \`darwin-arm64\` and \`linux-x86_64\`, with \`libkrun.h\` and \`SHA256SUMS\`. See \`RAVINE.md\` for the full change ledger. Consume in \`amontlabs/ravine\` with \`vm/libkrun/bump.sh $TAG\`." \
+            "$RUNNER_TEMP/release/libkrun-darwin-arm64.dylib" \
+            "$RUNNER_TEMP/release/libkrun-linux-x86_64.so" \
+            "$RUNNER_TEMP/release/libkrun.h" \
+            "$RUNNER_TEMP/release/SHA256SUMS"
