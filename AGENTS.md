@@ -109,3 +109,47 @@ See: [`docs/vm-lifecycle.md`](docs/vm-lifecycle.md)
 The guest ISA always matches the host ISA — KVM, HVF, and WHP use hardware virtualization, not emulation.
 - **Linux** (x86_64, aarch64, riscv64): primary guest OS
 - **FreeBSD** (same arch as host): experimental; requires building the FreeBSD init with `make BUILD_BSD_INIT=1`
+
+
+## Ravine fork rules
+
+This section applies only to `amontlabs/libkrun` on the `ravine` branch, in addition to the upstream rules above and [`CONTRIBUTING.md`](CONTRIBUTING.md). Never include this section, [`RAVINE.md`](RAVINE.md), the `README.md` fork notice, or `.github/workflows/ravine-release.yml` in any `pr/*` branch sent to `libkrun/libkrun`.
+
+### Branch discipline
+
+See [`RAVINE.md`](RAVINE.md) for the branch and release layout. When working in this fork:
+
+- Fast-forward `main` from `libkrun/libkrun` `main` only; never commit fork changes to `main`.
+- Rebase `ravine` linearly onto upstream release tags; never merge `libkrun/libkrun` into `ravine` with a merge commit.
+- Start every `pr/<topic>` branch from `libkrun/libkrun` `main` (never from `ravine`) and include only the commits for that single PR.
+
+### Checks, bindings, and commit trailers
+
+Follow the upstream commit format, coding conventions, and test matrix above (and in [`CONTRIBUTING.md`](CONTRIBUTING.md)) on every `pr/*` branch and every code commit on `ravine`:
+
+- Run `cargo fmt -- --check` (matching upstream CI) and the platform `cargo clippy --locked ... -- -D warnings` checks before committing.
+- Install `ffier-gen-c-header` `0.4.1` before running `make gen-libkrun-bindings` (and `make gen-init-blob-bindings` when init exports change), and commit the regenerated `include/` and `bindings/` files instead of hand-editing them.
+- Add `Assisted-by: <agent>:<model>` when AI tools made meaningful edits; never use `Co-authored-by` for an AI tool.
+- An agent never adds a `Signed-off-by` line, for itself or for a person. Only a human adds `Signed-off-by` after reviewing the change.
+
+### Ledger updates (`RAVINE.md`)
+
+- Always update `RAVINE.md` in its own commit on `ravine` (never mixed into a code commit, so code commits cherry-pick cleanly to `pr/*` branches).
+- Add new fork commits to the matching table in [`RAVINE.md`](RAVINE.md) and update PR or RFC status whenever it changes.
+- When rebasing `ravine` onto a new upstream release tag, update the base tag in `RAVINE.md` and `README.md`, drop commits that landed upstream, and move their rows to **Fixed upstream, no longer carried** with the upstream PR or commit and release tag (crediting Ravine only for changes Ravine contributed).
+
+### Hostile-guest review
+
+Treat every guest-controlled value across virtio queues, shared memory, consoles, vsock, and network frames as untrusted input:
+
+- Validate lengths, offsets, descriptor chains, and addresses; return an error or drop invalid frames instead of panicking a device worker or VMM thread.
+- Never double-read guest memory when inspecting or recording data that also goes to disk or another device (copy once into a bounded host bounce buffer, then perform the operation and notify hooks from that same buffer).
+- Bound host buffers driven by guest-controlled lengths with an explicit cap. Rate-limit guest-driven host log lines and escape terminal control and bidi characters.
+- Add unit tests for malformed or adversarial guest inputs (out-of-bounds ranges, concurrent guest buffer mutation, empty or oversized frames, connection or log floods) alongside every fix.
+
+### Releasing to Ravine
+
+1. Verify that the working tree is clean, formatting, clippy, and tests pass, and `RAVINE.md` matches the commits on `ravine`.
+2. Tag the tip of `ravine` as `ravine-v<upstream>-r<N>` (for example, `ravine-v2.0.0-r1`) and push the tag to `amontlabs/libkrun`.
+3. Wait for `.github/workflows/ravine-release.yml` to finish and publish the release artifacts on GitHub.
+4. In `amontlabs/ravine`, run `vm/libkrun/bump.sh` to update the pinned release and checksums.
