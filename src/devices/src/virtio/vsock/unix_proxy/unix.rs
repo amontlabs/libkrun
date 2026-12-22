@@ -128,7 +128,7 @@ fn credit_update(proxy: &mut super::UnixProxy, update: &mut ProxyUpdate) {
 }
 
 fn close_after_send_error(proxy: &mut super::UnixProxy, err: Errno) -> ProxyUpdate {
-    warn!("unix proxy send error: id={}, err={}", proxy.id, err);
+    warn_ratelimited!("unix proxy send error: id={}, err={}", proxy.id, err);
     proxy.close()
 }
 
@@ -295,7 +295,7 @@ fn send_data(proxy: &mut super::UnixProxy, data: &[u8]) -> ProxyUpdate {
     let mut update = ProxyUpdate::default();
     if sent < data.len() {
         if let Err(error) = proxy.send_queue.push(&data[sent..]) {
-            warn!(
+            warn_ratelimited!(
                 "unix proxy send queue refused data: id={}, err={error:?}",
                 proxy.id
             );

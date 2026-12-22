@@ -48,7 +48,7 @@ fn unix_sockaddr(path: &str) -> (SOCKADDR_UN, i32) {
     let max_len = sa.sun_path.len() - 1;
 
     if pb.len() > max_len {
-        warn!("AF_UNIX path too long, truncating: {}", path);
+        warn_ratelimited!("AF_UNIX path too long, truncating: {}", path);
     }
 
     for (slot, &byte) in sa.sun_path.iter_mut().take(max_len).zip(pb) {
@@ -111,7 +111,7 @@ pub(crate) fn do_connect(proxy: &mut super::UnixProxy) -> ProxyUpdate {
     let path_str = match proxy.path.to_str() {
         Some(s) => s,
         None => {
-            warn!("unix proxy: invalid path");
+            warn_ratelimited!("unix proxy: invalid path");
             return update;
         }
     };
@@ -140,7 +140,7 @@ pub(crate) fn do_connect(proxy: &mut super::UnixProxy) -> ProxyUpdate {
                 EventSet::IN | EventSet::OUT | EventSet::CONNECT | EventSet::EDGE_TRIGGERED,
             ));
         } else {
-            warn!("unix proxy connect error: id={} err={e}", proxy.id);
+            warn_ratelimited!("unix proxy connect error: id={} err={e}", proxy.id);
         }
     }
 
@@ -201,7 +201,7 @@ pub(crate) fn sendmsg(proxy: &mut UnixProxy, pkt: &VsockPacket) -> ProxyUpdate {
     if written < data.len()
         && let Err(error) = proxy.send_queue.push(&data[written..])
     {
-        warn!(
+        warn_ratelimited!(
             "unix proxy send queue refused data: id={}, err={error:?}",
             proxy.id
         );
@@ -222,7 +222,7 @@ fn write_host(proxy: &UnixProxy, data: &[u8]) -> io::Result<usize> {
 }
 
 fn fail_write(proxy: &mut UnixProxy, error: io::Error) -> ProxyUpdate {
-    warn!("unix proxy send error: id={}, err={error}", proxy.id);
+    warn_ratelimited!("unix proxy send error: id={}, err={error}", proxy.id);
     proxy.close()
 }
 

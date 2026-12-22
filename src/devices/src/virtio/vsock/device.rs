@@ -121,7 +121,7 @@ impl Vsock {
                     }
                 }
                 Err(e) => {
-                    warn!("RX queue error: {e:?}");
+                    warn_ratelimited!("RX queue error: {e:?}");
                     0
                 }
             };
@@ -157,7 +157,7 @@ impl Vsock {
             let pkt = match VsockPacket::from_tx_virtq_head(&head) {
                 Ok(pkt) => pkt,
                 Err(e) => {
-                    error!("error reading TX packet: {e:?}");
+                    error_ratelimited!("error reading TX packet: {e:?}");
                     have_used = true;
                     if let Err(e) = queue_tx.add_used(mem, head.index, 0) {
                         error!("failed to add used elements to the queue: {e:?}");
@@ -228,7 +228,7 @@ impl VirtioDevice for Vsock {
             4 if data.len() == 4 => {
                 byte_order::write_le_u32(data, ((self.cid() >> 32) & 0xffff_ffff) as u32)
             }
-            _ => warn!(
+            _ => warn_ratelimited!(
                 "virtio-vsock received invalid read request of {} bytes at offset {}",
                 data.len(),
                 offset
@@ -237,7 +237,7 @@ impl VirtioDevice for Vsock {
     }
 
     fn write_config(&mut self, offset: u64, data: &[u8]) {
-        warn!(
+        warn_ratelimited!(
             "guest driver attempted to write device config (offset={:x}, len={:x})",
             offset,
             data.len()

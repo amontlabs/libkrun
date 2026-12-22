@@ -13,12 +13,15 @@ extern crate log;
 use std::fmt;
 use std::io;
 
+// Before the modules that use its macros.
+#[macro_use]
+mod log_budget;
+
 mod bus;
 pub mod display;
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 pub mod fdt;
 pub mod legacy;
-mod log_budget;
 pub mod pci;
 pub mod virtio;
 #[cfg(windows)]

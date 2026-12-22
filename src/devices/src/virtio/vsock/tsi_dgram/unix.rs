@@ -89,7 +89,7 @@ pub(crate) fn create(
             }
         });
         if let Err(error) = result {
-            warn!("couldn't raise the UDP send buffer: id={id}, err={error}");
+            warn_ratelimited!("couldn't raise the UDP send buffer: id={id}, err={error}");
         }
         None
     };

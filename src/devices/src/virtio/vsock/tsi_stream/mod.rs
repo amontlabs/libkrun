@@ -273,11 +273,15 @@ impl TsiStreamProxy {
 
     fn abort_send(&mut self, error: EnqueueError) -> ProxyUpdate {
         match error {
-            EnqueueError::Capacity => warn!("send queue capacity exceeded: id={}", self.id),
-            EnqueueError::Budget => {
-                warn!("aggregate send queue budget exceeded: id={}", self.id)
+            EnqueueError::Capacity => {
+                warn_ratelimited!("send queue capacity exceeded: id={}", self.id)
             }
-            EnqueueError::Alloc => error!("could not allocate send queue storage: id={}", self.id),
+            EnqueueError::Budget => {
+                warn_ratelimited!("aggregate send queue budget exceeded: id={}", self.id)
+            }
+            EnqueueError::Alloc => {
+                error_ratelimited!("could not allocate send queue storage: id={}", self.id)
+            }
         }
         self.reset_after_error()
     }
@@ -291,7 +295,7 @@ impl TsiStreamProxy {
     }
 
     fn fail_write(&mut self, err: io::Error) -> ProxyUpdate {
-        warn!("error writing to host socket: id={}, err={err}", self.id);
+        warn_ratelimited!("error writing to host socket: id={}, err={err}", self.id);
         self.reset_after_error()
     }
 

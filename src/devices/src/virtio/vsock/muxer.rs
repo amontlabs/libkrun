@@ -169,7 +169,7 @@ fn queue_or_warn(rxq_mutex: &Arc<Mutex<MuxerRxQ>>, rx: MuxerRx) -> bool {
     if rxq_mutex.lock().unwrap().push(rx) {
         true
     } else {
-        warn!("guest RX queue full, dropping a pending reply");
+        warn_ratelimited!("guest RX queue full, dropping a pending reply");
         false
     }
 }
@@ -360,11 +360,11 @@ impl VsockMuxer {
         match update.remove_proxy {
             ProxyRemoval::Keep => {}
             ProxyRemoval::Immediate => {
-                info!("immediately removing proxy: {key:?}");
+                debug!("immediately removing proxy: {key:?}");
                 self.proxy_map.write().unwrap().remove(key);
             }
             ProxyRemoval::Deferred => {
-                info!("deferring proxy removal: {key:?}");
+                debug!("deferring proxy removal: {key:?}");
                 if let Some(reaper_sender) = &self.reaper_sender
                     && reaper_sender.send(key).is_err()
                 {
@@ -547,7 +547,9 @@ impl VsockMuxer {
             let id = ((req.peer_port as u64) << 32) | (defs::TSI_PROXY_PORT as u64);
             debug!("proxy connect request: id={id}");
             if self.is_host_listener_id(id) || self.is_protected_unix_path(&req.addr) {
-                warn!("rejecting guest connection to a host-side listening unix socket");
+                warn_ratelimited!(
+                    "rejecting guest connection to a host-side listening unix socket"
+                );
                 self.control_error(pkt, -libc::EACCES);
                 return;
             }
@@ -739,7 +741,7 @@ impl VsockMuxer {
             .contains(TsiFlags::FAIL_ON_TCP_PUBLICATION_ERROR);
         let id = ((req.peer_port as u64) << 32) | (defs::TSI_PROXY_PORT as u64);
         if self.is_host_listener_id(id) || self.is_protected_unix_path(&req.addr) {
-            warn!("rejecting guest listen on a host-side listening unix socket");
+            warn_ratelimited!("rejecting guest listen on a host-side listening unix socket");
             self.push_packet(MuxerRx::ListenResponse {
                 request_id: pkt.control_request_id(),
                 operation: pkt.control_operation(),
@@ -1052,7 +1054,7 @@ impl VsockMuxer {
                 if let Some(limit) = self.proxy_limit
                     && proxy_map.len() >= limit
                 {
-                    warn!("refusing guest connection: proxy limit reached");
+                    warn_ratelimited!("refusing guest connection: proxy limit reached");
                     self.push_packet(MuxerRx::Reset {
                         local_port: pkt.dst_port(),
                         peer_port: pkt.src_port(),
@@ -1062,7 +1064,9 @@ impl VsockMuxer {
                 let mem = self.mem.as_ref().unwrap();
                 let queue = self.queue.as_ref().unwrap();
                 if *listen {
-                    warn!("Attempting to connect a socket that is listening, sending rst");
+                    warn_ratelimited!(
+                        "Attempting to connect a socket that is listening, sending rst"
+                    );
                     let rx = MuxerRx::Reset {
                         local_port: pkt.dst_port(),
                         peer_port: pkt.src_port(),
@@ -1089,7 +1093,7 @@ impl VsockMuxer {
                 ) {
                     Ok(unix) => unix,
                     Err(e) => {
-                        error!(
+                        error_ratelimited!(
                             "error creating unix proxy for port {}, sending rst: {e}",
                             pkt.dst_port()
                         );
@@ -1105,7 +1109,7 @@ impl VsockMuxer {
                     unix.status(),
                     ProxyStatus::Connected | ProxyStatus::Connecting
                 ) {
-                    error!(
+                    error_ratelimited!(
                         "error connecting unix proxy for port {} to {}, sending rst",
                         pkt.dst_port(),
                         path.display()
@@ -1290,7 +1294,7 @@ impl VsockMuxer {
             uapi::VSOCK_OP_CREDIT_UPDATE => self.process_op_credit_update(pkt),
             uapi::VSOCK_OP_RW => self.process_stream_rw(pkt),
             uapi::VSOCK_OP_RST => self.process_stream_rst(pkt),
-            _ => warn!("stream: unhandled op={}", pkt.op()),
+            _ => warn_ratelimited!("stream: unhandled op={}", pkt.op()),
         }
         Ok(())
     }

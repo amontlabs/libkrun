@@ -39,6 +39,33 @@ impl LogBudget {
     }
 }
 
+/// Log a message that a guest can trigger at will: 20 at once, then one per second. Each place
+/// that uses this has a budget of its own, so one flood does not hide the messages of another.
+macro_rules! log_ratelimited {
+    ($level:expr, $($arg:tt)+) => {{
+        static BUDGET: std::sync::Mutex<$crate::log_budget::LogBudget> =
+            std::sync::Mutex::new($crate::log_budget::LogBudget::new(20, 1));
+        // A message that the filter drops must not use up the budget.
+        if log::log_enabled!($level) {
+            let admitted = BUDGET.lock().unwrap().admit(std::time::Instant::now());
+            if let Some(suppressed) = admitted {
+                if suppressed > 0 {
+                    log::log!($level, "[{suppressed} messages like the next one suppressed]");
+                }
+                log::log!($level, $($arg)+);
+            }
+        }
+    }};
+}
+
+macro_rules! warn_ratelimited {
+    ($($arg:tt)+) => { log_ratelimited!(log::Level::Warn, $($arg)+) };
+}
+
+macro_rules! error_ratelimited {
+    ($($arg:tt)+) => { log_ratelimited!(log::Level::Error, $($arg)+) };
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;

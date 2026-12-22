@@ -626,9 +626,9 @@ impl VsockPacket {
             Some(AddressFamily::Unix) => debug!("parse_address: AF_UNIX"),
             _ => {
                 if let Some(family) = sockaddr.family() {
-                    warn!("parse_address: unsupported family {family:?}");
+                    warn_ratelimited!("parse_address: unsupported family {family:?}");
                 } else {
-                    warn!("parse_address: error parsing family");
+                    warn_ratelimited!("parse_address: error parsing family");
                 }
                 return None;
             }
@@ -668,7 +668,7 @@ impl VsockPacket {
             defs::LINUX_AF_UNIX => {
                 // On macOS, SockaddrStorage doesn't implement `from_raw` for
                 // Unix sockets, nor a way to cast an UnixPath to it.
-                error!("AF_UNIX sockets aren't yet supported on macOS");
+                error_ratelimited!("AF_UNIX sockets aren't yet supported on macOS");
                 None
             }
             _ => None,
