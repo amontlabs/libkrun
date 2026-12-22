@@ -1926,10 +1926,15 @@ impl NetDevice {
     ///
     /// Takes ownership of `fd`; the caller must not close it after this call.
     ///
-    /// libkrun doesn't change the socket buffer sizes of `fd`. On macOS the
-    /// send buffer of a datagram socket limits the largest datagram, so the
-    /// caller must size both ends for the largest frame: 65550 bytes by default,
-    /// 65562 bytes with `VNET_HDR`, which keeps the 12-byte header in front.
+    /// On macOS, where the socket buffers limit the largest datagram, libkrun
+    /// raises the send buffer of `fd` to at least 65562 bytes and its receive
+    /// buffer to at least 7 MiB, and keeps larger ones set by the caller. The
+    /// caller must still size the peer's end: its send buffer for the largest
+    /// frame (65550 bytes by default, 65562 bytes with `VNET_HDR`, which keeps
+    /// the 12-byte header in front), and its receive buffer larger than that
+    /// (for example 1 MiB or more), since it also holds the sender's address
+    /// and queued frames. Elsewhere libkrun doesn't change the buffer sizes of
+    /// `fd`.
     #[cfg(unix)]
     pub fn new_unixgram_fd(
         id: &str,

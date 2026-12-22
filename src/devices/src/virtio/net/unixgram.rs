@@ -3,7 +3,11 @@ use nix::sys::socket::{
     AddressFamily, MsgFlags, SockFlag, SockType, UnixAddr, bind, connect, getsockopt, recv, send,
     setsockopt, socket, sockopt,
 };
+#[cfg(target_os = "macos")]
+use nix::sys::socket::{GetSockOpt, SetSockOpt};
 use nix::unistd::unlink;
+#[cfg(target_os = "macos")]
+use std::fmt::Debug;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::process;
@@ -43,6 +47,19 @@ const SOCKET_SNDBUF_VNET_HDR: usize = DEFAULT_SOCKET_BUF_SIZE;
 
 const SOCKET_RCVBUF: usize = DEFAULT_SOCKET_BUF_SIZE;
 
+#[cfg(target_os = "macos")]
+fn grow_buffer<O>(fd: &OwnedFd, opt: O, size: usize)
+where
+    O: GetSockOpt<Val = usize> + SetSockOpt<Val = usize> + Debug,
+{
+    if getsockopt(fd, opt).is_ok_and(|current| current >= size) {
+        return;
+    }
+    if let Err(e) = setsockopt(fd, opt, &size) {
+        warn!("Failed to grow {opt:?} to {size} bytes: {e}");
+    }
+}
+
 pub struct Unixgram {
     fd: OwnedFd,
     retries: u64,
@@ -67,8 +84,13 @@ impl Unixgram {
             Err(e) => error!("couldn't obtain fd flags id={fd:?}, err={e}"),
         };
 
+        // Linux's defaults fit the largest frame, and setting a size there could shrink a buffer
+        // the caller raised above the system limit with SO_SNDBUFFORCE or SO_RCVBUFFORCE.
         #[cfg(target_os = "macos")]
         {
+            grow_buffer(&fd, sockopt::SndBuf, MAX_BUFFER_SIZE);
+            grow_buffer(&fd, sockopt::RcvBuf, SOCKET_RCVBUF);
+
             // nix doesn't provide an abstraction for SO_NOSIGPIPE, fall back to libc.
             let option_value: libc::c_int = 1;
             unsafe {
@@ -289,29 +311,47 @@ mod tests {
     }
 
     #[test]
-    fn carries_a_full_size_frame_with_vnet_hdr() {
+    fn carries_full_size_frames_on_a_default_sized_socket() {
         use super::super::MAX_BUFFER_SIZE;
-        let (ours, peer) = pair();
-        // On macOS the send buffer caps the datagram size; size both ends the
-        // way a caller of new_unixgram_fd has to.
-        for fd in [&ours, &peer] {
-            setsockopt(fd, sockopt::SndBuf, &MAX_BUFFER_SIZE).unwrap();
-            setsockopt(fd, sockopt::RcvBuf, &(4 * MAX_BUFFER_SIZE)).unwrap();
-        }
-        let mut backend = Unixgram::new(ours).with_vnet_hdr(true);
-        let mut frame: Vec<u8> = (0..MAX_BUFFER_SIZE).map(|i| i as u8).collect();
-        frame[1] = 1; // VIRTIO_NET_HDR_GSO_TCPV4
-        backend.write_frame(VNET_HDR_LEN, &mut frame).unwrap();
-        let mut got = vec![0u8; MAX_BUFFER_SIZE + 1];
-        let n = recv(peer.as_raw_fd(), &mut got, MsgFlags::empty()).unwrap();
-        assert_eq!(n, MAX_BUFFER_SIZE);
-        assert_eq!(&got[..n], &frame[..]);
+        for vnet_hdr in [false, true] {
+            let (ours, peer) = pair();
+            // On macOS the peer's buffers limit the datagram size as well; size
+            // them the way a caller of new_unixgram_fd has to.
+            setsockopt(&peer, sockopt::SndBuf, &MAX_BUFFER_SIZE).unwrap();
+            setsockopt(&peer, sockopt::RcvBuf, &(4 * MAX_BUFFER_SIZE)).unwrap();
+            let mut backend = Unixgram::new(ours).with_vnet_hdr(vnet_hdr);
+            let start = if vnet_hdr { 0 } else { VNET_HDR_LEN };
+            let mut frame: Vec<u8> = (0..MAX_BUFFER_SIZE).map(|i| i as u8).collect();
+            frame[..VNET_HDR_LEN].fill(0);
+            backend.write_frame(VNET_HDR_LEN, &mut frame).unwrap();
+            let mut got = vec![0u8; MAX_BUFFER_SIZE + 1];
+            let n = recv(peer.as_raw_fd(), &mut got, MsgFlags::empty()).unwrap();
+            assert_eq!(&got[..n], &frame[start..]);
 
-        send(peer.as_raw_fd(), &frame, MsgFlags::empty()).unwrap();
-        let mut buf = vec![0u8; MAX_BUFFER_SIZE];
-        let n = backend.read_frame(&mut buf).unwrap();
-        assert_eq!(n, MAX_BUFFER_SIZE);
-        assert_eq!(buf, frame);
+            send(peer.as_raw_fd(), &frame[start..], MsgFlags::empty()).unwrap();
+            let mut buf = vec![0xffu8; MAX_BUFFER_SIZE];
+            let n = backend.read_frame(&mut buf).unwrap();
+            assert_eq!(n, MAX_BUFFER_SIZE);
+            assert_eq!(buf, frame);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn keeps_larger_buffers_set_by_the_caller() {
+        let (ours, _peer) = pair();
+        setsockopt(&ours, sockopt::SndBuf, &(2 * MAX_BUFFER_SIZE)).unwrap();
+        setsockopt(&ours, sockopt::RcvBuf, &(2 * MAX_BUFFER_SIZE)).unwrap();
+        let snd = getsockopt(&ours, sockopt::SndBuf).unwrap();
+        let rcv = getsockopt(&ours, sockopt::RcvBuf).unwrap();
+
+        grow_buffer(&ours, sockopt::SndBuf, snd / 4);
+        grow_buffer(&ours, sockopt::RcvBuf, rcv / 4);
+        assert_eq!(getsockopt(&ours, sockopt::SndBuf), Ok(snd));
+        assert_eq!(getsockopt(&ours, sockopt::RcvBuf), Ok(rcv));
+
+        let backend = Unixgram::new(ours).with_vnet_hdr(true);
+        assert_eq!(getsockopt(&backend.fd, sockopt::SndBuf), Ok(snd));
     }
 
     #[test]
