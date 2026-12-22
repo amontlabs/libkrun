@@ -13,13 +13,13 @@ use std::ops::Range;
 use std::result;
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::super::{FC_EXIT_CODE_GENERIC_ERROR, FC_EXIT_CODE_OK};
 use crate::vmm::vmm_config::machine_config::CpuFeaturesTemplate;
 
 use arch::ArchMemoryInfo;
-use crossbeam_channel::{Receiver, Sender, after, select, unbounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, after, select, unbounded};
 use devices::legacy::VcpuList;
 use hvf::{HvfVcpu, HvfVm, VcpuExit, Vcpus};
 use utils::eventfd::EventFd;
@@ -590,7 +590,9 @@ impl Vcpu {
             // An out-of-band pause request breaks the vCPU out of HVF via
             // `vcpu_request_exit` (-> Canceled), so we observe it here between
             // guest runs and freeze on this thread, where the HvfVcpu lives.
-            if let Ok(VcpuEvent::Pause) = self.event_receiver.try_recv() {
+            // Requests that timed out may be queued before the latest one, whose
+            // `vcpu_request_exit` breaks the vCPU out only once for all of them.
+            while let Ok(VcpuEvent::Pause) = self.event_receiver.try_recv() {
                 self.pause_and_park(&hvf_vcpu);
             }
             match self.run_emulation(&mut hvf_vcpu) {
@@ -732,6 +734,8 @@ pub struct VcpuHandle {
     event_sender: Sender<VcpuEvent>,
     response_receiver: Receiver<VcpuResponse>,
     hvf_id: u64,
+    /// Events the vCPU has not answered yet. It answers each of them once, in order.
+    owed: u32,
 }
 
 impl VcpuHandle {
@@ -745,6 +749,7 @@ impl VcpuHandle {
             event_sender,
             response_receiver,
             hvf_id,
+            owed: 0,
         }
     }
 
@@ -754,10 +759,32 @@ impl VcpuHandle {
         self.hvf_id
     }
 
-    pub fn send_event(&self, event: VcpuEvent) -> Result<()> {
+    pub fn send_event(&mut self, event: VcpuEvent) -> Result<()> {
         self.event_sender
             .send(event)
-            .map_err(|_| Error::VcpuChannelClosed)
+            .map_err(|_| Error::VcpuChannelClosed)?;
+        self.owed += 1;
+        Ok(())
+    }
+
+    pub fn owes_answer(&self) -> bool {
+        self.owed > 0
+    }
+
+    /// Wait for the answer to the last event sent. Late answers to earlier events, whose
+    /// wait timed out, are dropped so that they are not mistaken for it.
+    pub fn answer(&mut self, timeout: Duration) -> result::Result<VcpuResponse, RecvTimeoutError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let response = self.response_receiver.recv_deadline(deadline)?;
+            if matches!(response, VcpuResponse::Paused | VcpuResponse::Resumed) {
+                self.owed -= 1;
+                if self.owed > 0 {
+                    continue;
+                }
+            }
+            return Ok(response);
+        }
     }
 
     pub fn response_receiver(&self) -> &Receiver<VcpuResponse> {
@@ -777,11 +804,7 @@ enum VcpuEmulation {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(target_arch = "x86_64")]
-    use crossbeam_channel::RecvTimeoutError;
     use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
-    #[cfg(target_arch = "x86_64")]
-    use std::time::Duration;
 
     use super::*;
     use crate::vmm::macos::vm_map;
@@ -1138,9 +1161,58 @@ mod tests {
         );
     }
 
+    fn test_handle() -> (VcpuHandle, Receiver<VcpuEvent>, Sender<VcpuResponse>) {
+        let (event_sender, event_receiver) = unbounded();
+        let (response_sender, response_receiver) = unbounded();
+        let handle = VcpuHandle::new(event_sender, response_receiver, 0, thread::spawn(|| {}));
+        (handle, event_receiver, response_sender)
+    }
+
+    #[test]
+    fn late_answers_are_not_mistaken_for_the_awaited_one() {
+        let (mut handle, _events, responses) = test_handle();
+
+        handle.send_event(VcpuEvent::Pause).unwrap();
+        assert_eq!(
+            handle.answer(Duration::ZERO),
+            Err(RecvTimeoutError::Timeout)
+        );
+        handle.send_event(VcpuEvent::Resume(0)).unwrap();
+        handle.send_event(VcpuEvent::Pause).unwrap();
+
+        // The late answers alone do not satisfy the last pause.
+        responses.send(VcpuResponse::Paused).unwrap();
+        responses.send(VcpuResponse::Resumed).unwrap();
+        assert_eq!(
+            handle.answer(Duration::ZERO),
+            Err(RecvTimeoutError::Timeout)
+        );
+
+        responses.send(VcpuResponse::Paused).unwrap();
+        assert_eq!(handle.answer(Duration::ZERO), Ok(VcpuResponse::Paused));
+
+        handle.send_event(VcpuEvent::Resume(0)).unwrap();
+        responses.send(VcpuResponse::Resumed).unwrap();
+        assert_eq!(handle.answer(Duration::ZERO), Ok(VcpuResponse::Resumed));
+    }
+
+    #[test]
+    fn exit_is_reported_whatever_is_owed() {
+        let (mut handle, _events, responses) = test_handle();
+        handle.send_event(VcpuEvent::Pause).unwrap();
+        handle.send_event(VcpuEvent::Resume(0)).unwrap();
+
+        responses.send(VcpuResponse::Exited(3)).unwrap();
+        assert_eq!(handle.answer(Duration::ZERO), Ok(VcpuResponse::Exited(3)));
+    }
+
     #[cfg(target_arch = "x86_64")]
     // Sends an event to a vcpu and expects a particular response.
-    fn queue_event_expect_response(handle: &VcpuHandle, event: VcpuEvent, response: VcpuResponse) {
+    fn queue_event_expect_response(
+        handle: &mut VcpuHandle,
+        event: VcpuEvent,
+        response: VcpuResponse,
+    ) {
         handle
             .send_event(event)
             .expect("failed to send event to vcpu");
@@ -1155,7 +1227,7 @@ mod tests {
 
     #[cfg(target_arch = "x86_64")]
     // Sends an event to a vcpu and expects no response.
-    fn queue_event_expect_timeout(handle: &VcpuHandle, event: VcpuEvent) {
+    fn queue_event_expect_timeout(handle: &mut VcpuHandle, event: VcpuEvent) {
         handle
             .send_event(event)
             .expect("failed to send event to vcpu");
