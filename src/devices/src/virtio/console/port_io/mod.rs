@@ -1,7 +1,10 @@
 use log::Level;
 use std::io;
+use std::time::Instant;
 use utils::eventfd::EventFd;
 use vm_memory::{VolatileSlice, WriteVolatile};
+
+use crate::log_budget::LogBudget;
 
 #[cfg(unix)]
 mod unix;
@@ -50,22 +53,65 @@ impl PortTerminalProperties for PortTerminalPropertiesFixed {
     }
 }
 
-#[derive(Default)]
 pub struct PortOutputLog {
     buf: Vec<u8>,
+    budget: LogBudget,
 }
 
 impl PortOutputLog {
     const FORCE_FLUSH_TRESHOLD: usize = 512;
     const LOG_TARGET: &'static str = "init_or_kernel";
+    const MAX_MESSAGE_LEN: usize = 1024;
+    // Large enough for a verbose boot, so that only a guest flooding its console hits it.
+    const BUDGET_MESSAGES: u32 = 4096;
+    const BUDGET_MESSAGES_PER_SECOND: u32 = 16;
 
     fn new() -> Self {
-        Self::default()
+        Self {
+            buf: Vec::new(),
+            budget: LogBudget::new(Self::BUDGET_MESSAGES, Self::BUDGET_MESSAGES_PER_SECOND),
+        }
     }
 
-    fn force_flush(&mut self) {
-        log::log!(target: PortOutputLog::LOG_TARGET, Level::Error, "[missing newline]{}", escape_line(&self.buf));
-        self.buf.clear();
+    /// Pass the lines the guest has completed to `log`, as far as the budget allows.
+    fn flush(&mut self, now: Instant, mut log: impl FnMut(&str)) {
+        let mut start = 0;
+        for i in 0..self.buf.len() {
+            if self.buf[i] == b'\n' {
+                log_line(&mut self.budget, now, "", &self.buf[start..i], &mut log);
+                start = i + 1;
+            }
+        }
+        self.buf.drain(0..start);
+        // Make sure to not grow the internal buffer forever!
+        if self.buf.len() > Self::FORCE_FLUSH_TRESHOLD {
+            let prefix = "[missing newline]";
+            log_line(&mut self.budget, now, prefix, &self.buf, &mut log);
+            self.buf.clear();
+        }
+    }
+}
+
+/// Log a line of guest output, in messages of at most `MAX_MESSAGE_LEN` bytes of it.
+fn log_line(
+    budget: &mut LogBudget,
+    now: Instant,
+    prefix: &str,
+    mut line: &[u8],
+    log: &mut impl FnMut(&str),
+) {
+    loop {
+        let (part, rest) = line.split_at(line.len().min(PortOutputLog::MAX_MESSAGE_LEN));
+        if let Some(suppressed) = budget.admit(now) {
+            if suppressed > 0 {
+                log(&format!("[{suppressed} console messages suppressed]"));
+            }
+            log(&format!("{prefix}{}", escape_line(part)));
+        }
+        if rest.is_empty() {
+            return;
+        }
+        line = rest;
     }
 }
 
@@ -91,19 +137,10 @@ fn escape_line(line: &[u8]) -> String {
 impl PortOutput for PortOutputLog {
     fn write_volatile(&mut self, buf: &VolatileSlice) -> Result<usize, io::Error> {
         self.buf.write_volatile(buf).map_err(io::Error::other)?;
-
-        let mut start = 0;
-        for (i, ch) in self.buf.iter().cloned().enumerate() {
-            if ch == b'\n' {
-                log::log!(target: PortOutputLog::LOG_TARGET, Level::Error, "{}", escape_line(&self.buf[start..i]));
-                start = i + 1;
-            }
-        }
-        self.buf.drain(0..start);
-        // Make sure to not grow the internal buffer forever!
-        if self.buf.len() > PortOutputLog::FORCE_FLUSH_TRESHOLD {
-            self.force_flush()
-        }
+        self.flush(
+            Instant::now(),
+            |message| log::log!(target: Self::LOG_TARGET, Level::Error, "{message}"),
+        );
         Ok(buf.len())
     }
 
@@ -126,7 +163,16 @@ impl Default for PortInputEmpty {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
+
+    fn write(output: &mut PortOutputLog, now: Instant, data: &[u8]) -> Vec<String> {
+        let mut messages = Vec::new();
+        output.buf.extend_from_slice(data);
+        output.flush(now, |message| messages.push(message.to_string()));
+        messages
+    }
 
     #[test]
     fn characters_that_alter_the_display_are_escaped() {
@@ -155,5 +201,60 @@ mod tests {
         assert_eq!(escape_line(b"line\r"), "line");
         assert_eq!(escape_line(b"a\rb\r\r"), r"a\rb\r");
         assert_eq!(escape_line(b"\r"), "");
+    }
+
+    #[test]
+    fn incomplete_line_is_kept_until_it_ends_or_grows_too_long() {
+        let now = Instant::now();
+        let mut output = PortOutputLog::new();
+        assert!(write(&mut output, now, b"hel").is_empty());
+        assert_eq!(write(&mut output, now, b"lo\n\nwor"), ["hello", ""]);
+        assert_eq!(write(&mut output, now, b"ld\r\n"), ["world"]);
+
+        let long = "x".repeat(PortOutputLog::FORCE_FLUSH_TRESHOLD + 1);
+        assert_eq!(
+            write(&mut output, now, long.as_bytes()),
+            [format!("[missing newline]{long}")]
+        );
+        assert!(output.buf.is_empty());
+    }
+
+    #[test]
+    fn long_line_is_split() {
+        const MAX: usize = PortOutputLog::MAX_MESSAGE_LEN;
+        for (len, parts) in [(MAX, 1), (MAX + 1, 2), (3 * MAX, 3)] {
+            let line = "x".repeat(len);
+            let messages = write(
+                &mut PortOutputLog::new(),
+                Instant::now(),
+                format!("{line}\n").as_bytes(),
+            );
+            assert_eq!(messages.len(), parts);
+            assert!(messages.iter().all(|message| message.len() <= MAX));
+            assert_eq!(messages.concat(), line);
+        }
+    }
+
+    #[test]
+    fn flood_is_suppressed_until_the_budget_recovers() {
+        const BURST: usize = PortOutputLog::BUDGET_MESSAGES as usize;
+        let now = Instant::now();
+        let mut output = PortOutputLog::new();
+
+        // Empty lines are not free, and neither are the parts of a long one.
+        let long_line = vec![b'x'; 2 * PortOutputLog::MAX_MESSAGE_LEN];
+        let flood = [&vec![b'\n'; BURST - 1][..], &long_line, b"\n\n"].concat();
+        assert_eq!(write(&mut output, now, &flood).len(), BURST);
+
+        let later = now + Duration::from_secs(1);
+        assert_eq!(
+            write(&mut output, later, b"back\n"),
+            ["[2 console messages suppressed]", "back"]
+        );
+        let sustained = write(&mut output, later, &flood).len();
+        assert_eq!(
+            sustained as u32,
+            PortOutputLog::BUDGET_MESSAGES_PER_SECOND - 1
+        );
     }
 }

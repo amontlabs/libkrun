@@ -18,6 +18,7 @@ pub mod display;
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 pub mod fdt;
 pub mod legacy;
+mod log_budget;
 pub mod pci;
 pub mod virtio;
 #[cfg(windows)]
