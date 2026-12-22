@@ -1,8 +1,14 @@
 use std::collections::HashMap;
 #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
 use std::ffi::CString;
+#[cfg(feature = "blk")]
+use std::ffi::c_void;
+#[cfg(feature = "blk")]
+use std::io;
 use std::io::IsTerminal;
 use std::marker::PhantomData;
+#[cfg(feature = "blk")]
+use std::mem;
 #[cfg(feature = "blk")]
 use std::num::NonZeroUsize;
 #[cfg(all(any(feature = "net", feature = "gpu"), not(target_os = "windows")))]
@@ -16,6 +22,8 @@ use std::os::windows::io::OwnedSocket;
 #[cfg(target_os = "windows")]
 use std::os::windows::io::{AsRawHandle, BorrowedHandle};
 use std::path::{Path, PathBuf};
+#[cfg(feature = "blk")]
+use std::ptr;
 use std::sync::atomic::AtomicI32;
 use std::sync::{Arc, Mutex};
 
@@ -45,6 +53,8 @@ pub use devices::virtio::fs::{CachePolicy, PermissionSemantics};
 use devices::virtio::gpu::GpuBackendConfig;
 #[cfg(all(feature = "gpu", target_os = "linux"))]
 use devices::virtio::gpu::GpuError;
+#[cfg(feature = "blk")]
+use devices::virtio::{BlockChange, BlockChangeVerdict, BlockWriteHook};
 use devices::virtio::{PortDescription, VirtioDevice, VirtioShmRegion, VmmExitObserver, port_io};
 #[cfg(any(feature = "gpu", feature = "vhost-user"))]
 use krun_display::DisplayBackend;
@@ -1763,6 +1773,64 @@ pub struct BlockDevice {
     sync_mode: SyncMode,
     parallel_reads: bool,
     read_pool_size: Option<NonZeroUsize>,
+    hooks: BlockHooks,
+}
+
+#[cfg(feature = "blk")]
+type WriteHookFn = unsafe extern "C" fn(*const c_void, u32, u64, u64) -> i32;
+#[cfg(feature = "blk")]
+type WrittenHookFn = unsafe extern "C" fn(*const c_void, u64, *const u8, u64);
+#[cfg(feature = "blk")]
+type DoneHookFn = unsafe extern "C" fn(*const c_void, u32, u64, u64, bool);
+
+/// The C callbacks that follow the changes to a disk.
+#[cfg(feature = "blk")]
+#[derive(Clone, Copy)]
+struct BlockHooks {
+    write: Option<WriteHookFn>,
+    written: Option<WrittenHookFn>,
+    done: Option<DoneHookFn>,
+    user: *const c_void,
+}
+
+// SAFETY: the caller of `BlockDevice::set_write_hook` promises that `user` can be used from any
+// thread.
+#[cfg(feature = "blk")]
+unsafe impl Send for BlockHooks {}
+#[cfg(feature = "blk")]
+unsafe impl Sync for BlockHooks {}
+
+#[cfg(feature = "blk")]
+impl BlockWriteHook for BlockHooks {
+    fn before_write(&self, change: BlockChange) -> io::Result<BlockChangeVerdict> {
+        let Some(write) = self.write else {
+            return Ok(BlockChangeVerdict::Proceed);
+        };
+        // SAFETY: the caller of `BlockDevice::set_write_hook` vouches for the function.
+        match unsafe { write(self.user, change.kind as u32, change.offset, change.len) } {
+            0 => Ok(BlockChangeVerdict::Proceed),
+            1 if self.written.is_some() => Ok(BlockChangeVerdict::ProceedAndReport),
+            1 => Err(io::Error::other("no written hook to report the bytes to")),
+            2 => Ok(BlockChangeVerdict::DropDiscard),
+            verdict => Err(io::Error::other(format!(
+                "the write hook returned {verdict}"
+            ))),
+        }
+    }
+
+    fn written(&self, offset: u64, data: &[u8]) {
+        if let Some(written) = self.written {
+            // SAFETY: the caller of `BlockDevice::set_written_hook` vouches for the function.
+            unsafe { written(self.user, offset, data.as_ptr(), data.len() as u64) }
+        }
+    }
+
+    fn done(&self, change: BlockChange, ok: bool) {
+        if let Some(done) = self.done {
+            // SAFETY: the caller of `BlockDevice::set_done_hook` vouches for the function.
+            unsafe { done(self.user, change.kind as u32, change.offset, change.len, ok) }
+        }
+    }
 }
 
 #[cfg_attr(feature = "ffi", ffier::export(send, cfg = "feature = \"blk\""))]
@@ -1786,6 +1854,12 @@ impl BlockDevice {
             sync_mode: SyncMode::default(),
             parallel_reads: false,
             read_pool_size: None,
+            hooks: BlockHooks {
+                write: None,
+                written: None,
+                done: None,
+                user: ptr::null(),
+            },
         })
     }
 
@@ -1823,6 +1897,90 @@ impl BlockDevice {
     pub fn set_read_pool_size(&mut self, size: u32) {
         self.read_pool_size = NonZeroUsize::new(size as usize);
     }
+
+    /// Call `hook` before each change that the guest makes to the disk.
+    ///
+    /// `hook` is an
+    /// `int32_t (*)(const void *user, uint32_t kind, uint64_t offset, uint64_t len)`.
+    /// `kind` is 0 for a write, 1 for a write of zeroes and 2 for a discard. The byte range
+    /// always lies inside the disk, and still holds its old bytes during the call. Requests
+    /// outside the disk fail without a call. The return value decides what happens:
+    ///
+    /// - 0: the change proceeds.
+    /// - 1: the change proceeds, and the function set with
+    ///   [`set_written_hook`](Self::set_written_hook) gets the bytes of a write. Without such a
+    ///   function, the request fails.
+    /// - 2: a discard completes without changing the disk. Other requests fail.
+    /// - Anything else: the request fails with an I/O error and the disk is unchanged.
+    ///
+    /// The hooks run on the device's worker thread, one at a time, and the guest's request waits
+    /// for them.
+    ///
+    /// Returns [`ConfigurationError::InvalidArg`] if `hook` is null.
+    ///
+    /// `hook` must have the type above, which libkrun cannot check. `user` is passed to every
+    /// hook as is. Both must stay valid, and usable from another thread, for as long as the VM
+    /// exists.
+    // ffier cannot export an `unsafe fn`, so the documentation states what the caller must ensure.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    pub fn set_write_hook(
+        &mut self,
+        hook: *const c_void,
+        user: *const c_void,
+    ) -> Result<(), ConfigurationError> {
+        // SAFETY: the caller promises that a non-null `hook` has this type.
+        let hook = unsafe { mem::transmute::<*const c_void, Option<WriteHookFn>>(hook) };
+        self.hooks.write = Some(hook.ok_or_else(|| null_hook("hook"))?);
+        self.hooks.user = user;
+        Ok(())
+    }
+
+    /// Call `written` with the bytes of each write for which the write hook returned 1.
+    ///
+    /// `written` is a
+    /// `void (*)(const void *user, uint64_t offset, const uint8_t *data, uint64_t len)`.
+    /// It gets a write in order, in pieces of at most 1 MiB, each once it was written to the
+    /// disk image.
+    /// `data` is only valid during the call.
+    ///
+    /// Returns [`ConfigurationError::InvalidArg`] if `written` is null.
+    ///
+    /// `written` must have the type above, which libkrun cannot check, and stay valid for as long as
+    /// the VM exists.
+    // ffier cannot export an `unsafe fn`, so the documentation states what the caller must ensure.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    pub fn set_written_hook(&mut self, written: *const c_void) -> Result<(), ConfigurationError> {
+        // SAFETY: the caller promises that a non-null `written` has this type.
+        let written = unsafe { mem::transmute::<*const c_void, Option<WrittenHookFn>>(written) };
+        self.hooks.written = Some(written.ok_or_else(|| null_hook("written"))?);
+        Ok(())
+    }
+
+    /// Call `done` when a change that the write hook let proceed has ended.
+    ///
+    /// `done` is a
+    /// `void (*)(const void *user, uint32_t kind, uint64_t offset, uint64_t len, bool ok)`.
+    /// It gets the arguments that the write hook got. If `ok` is false, the disk may hold a part
+    /// of the change. It is not called for a request that the write hook failed, nor for a
+    /// discard that it dropped.
+    ///
+    /// Returns [`ConfigurationError::InvalidArg`] if `done` is null.
+    ///
+    /// `done` must have the type above, which libkrun cannot check, and stay valid for as long as
+    /// the VM exists.
+    // ffier cannot export an `unsafe fn`, so the documentation states what the caller must ensure.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    pub fn set_done_hook(&mut self, done: *const c_void) -> Result<(), ConfigurationError> {
+        // SAFETY: the caller promises that a non-null `done` has this type.
+        let done = unsafe { mem::transmute::<*const c_void, Option<DoneHookFn>>(done) };
+        self.hooks.done = Some(done.ok_or_else(|| null_hook("done"))?);
+        Ok(())
+    }
+}
+
+#[cfg(feature = "blk")]
+fn null_hook(argument: &'static str) -> ConfigurationError {
+    ConfigurationError::invalid_arg(argument, "the function is null")
 }
 
 #[cfg(feature = "blk")]
@@ -1838,7 +1996,7 @@ impl<'vmm> AttachDevice<'vmm> for BlockDevice {
     ) -> Result<(), ConfigurationError> {
         use devices::virtio::CacheType;
 
-        let block = devices::virtio::Block::new(
+        let mut block = devices::virtio::Block::new(
             self.id,
             None,
             CacheType::auto(&self.disk_image_path),
@@ -1851,6 +2009,9 @@ impl<'vmm> AttachDevice<'vmm> for BlockDevice {
             self.read_pool_size,
         )
         .map_err(os_error("create the block device"))?;
+        if self.hooks.write.is_some() {
+            block.set_write_hook(Arc::new(self.hooks));
+        }
 
         let inner = Arc::new(Mutex::new(block));
         ctx.register(inner)
@@ -2872,5 +3033,138 @@ mod gpu_tests {
 
         gpu.set_render_server_fd(None);
         assert_eq!(peer2.read(&mut buf).unwrap(), 0);
+    }
+}
+
+#[cfg(all(test, feature = "blk"))]
+mod block_hooks_tests {
+    use std::cell::RefCell;
+    use std::slice;
+
+    use devices::virtio::BlockChangeKind;
+
+    use super::*;
+
+    const WRITE: BlockChange = BlockChange {
+        kind: BlockChangeKind::Write,
+        offset: 512,
+        len: 1024,
+    };
+    const DISCARD: BlockChange = BlockChange {
+        kind: BlockChangeKind::Discard,
+        offset: 4096,
+        len: 512,
+    };
+
+    #[derive(Debug, PartialEq)]
+    enum Call {
+        Write(u32, u64, u64),
+        Written(u64, Vec<u8>),
+        Done(u32, u64, u64, bool),
+    }
+
+    struct User {
+        verdict: i32,
+        calls: RefCell<Vec<Call>>,
+    }
+
+    impl User {
+        fn new(verdict: i32) -> Self {
+            Self {
+                verdict,
+                calls: RefCell::default(),
+            }
+        }
+
+        fn as_ptr(&self) -> *const c_void {
+            ptr::from_ref(self).cast()
+        }
+    }
+
+    unsafe extern "C" fn write(user: *const c_void, kind: u32, offset: u64, len: u64) -> i32 {
+        let user = unsafe { &*user.cast::<User>() };
+        user.calls.borrow_mut().push(Call::Write(kind, offset, len));
+        user.verdict
+    }
+
+    unsafe extern "C" fn written(user: *const c_void, offset: u64, data: *const u8, len: u64) {
+        let user = unsafe { &*user.cast::<User>() };
+        let data = unsafe { slice::from_raw_parts(data, len as usize) };
+        user.calls
+            .borrow_mut()
+            .push(Call::Written(offset, data.to_vec()));
+    }
+
+    unsafe extern "C" fn done(user: *const c_void, kind: u32, offset: u64, len: u64, ok: bool) {
+        let user = unsafe { &*user.cast::<User>() };
+        user.calls
+            .borrow_mut()
+            .push(Call::Done(kind, offset, len, ok));
+    }
+
+    fn device() -> BlockDevice {
+        BlockDevice::new("disk", Path::new("/nonexistent"), DiskFormat::Raw).unwrap()
+    }
+
+    #[test]
+    fn hooks_get_their_arguments_and_the_user_pointer() {
+        let user = User::new(1);
+        let mut device = device();
+        device.set_done_hook(done as *const c_void).unwrap();
+        device.set_written_hook(written as *const c_void).unwrap();
+        device
+            .set_write_hook(write as *const c_void, user.as_ptr())
+            .unwrap();
+
+        let verdict = device.hooks.before_write(WRITE).unwrap();
+        assert_eq!(verdict, BlockChangeVerdict::ProceedAndReport);
+        device.hooks.written(512, &[1, 2, 3]);
+        device.hooks.done(WRITE, true);
+        device.hooks.done(DISCARD, false);
+
+        assert_eq!(
+            *user.calls.borrow(),
+            [
+                Call::Write(0, 512, 1024),
+                Call::Written(512, vec![1, 2, 3]),
+                Call::Done(0, 512, 1024, true),
+                Call::Done(2, 4096, 512, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn verdicts_are_checked() {
+        for (verdict, expected) in [
+            (0, Some(BlockChangeVerdict::Proceed)),
+            (2, Some(BlockChangeVerdict::DropDiscard)),
+            // Nothing can take the bytes.
+            (1, None),
+            (3, None),
+            (-1, None),
+            (i32::MIN, None),
+        ] {
+            let user = User::new(verdict);
+            let mut device = device();
+            device
+                .set_write_hook(write as *const c_void, user.as_ptr())
+                .unwrap();
+            assert_eq!(device.hooks.before_write(DISCARD).ok(), expected);
+            // The other hooks are optional.
+            device.hooks.done(DISCARD, true);
+        }
+    }
+
+    #[test]
+    fn null_hooks_are_rejected() {
+        let mut device = device();
+        for result in [
+            device.set_write_hook(ptr::null(), ptr::null()),
+            device.set_written_hook(ptr::null()),
+            device.set_done_hook(ptr::null()),
+        ] {
+            assert!(matches!(result, Err(ConfigurationError::InvalidArg(_))));
+        }
+        assert!(device.hooks.write.is_none());
     }
 }

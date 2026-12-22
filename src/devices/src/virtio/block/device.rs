@@ -5,9 +5,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the THIRD-PARTY file.
 
+use std::cell::RefCell;
 use std::cmp;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::mem::size_of;
 use std::num::NonZeroUsize;
 #[cfg(target_os = "linux")]
@@ -39,7 +40,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
 };
 
-use super::worker::BlockWorker;
+use super::worker::{BlockWorker, RequestError};
+use super::write_hook::{BlockChange, BlockChangeKind, BlockChangeVerdict, BlockWriteHook};
 use super::{
     super::{ActivateResult, DeviceQueue, DeviceState, QueueConfig, TYPE_BLOCK, VirtioDevice},
     Error, NUM_QUEUES, QUEUE_CONFIG, SECTOR_SHIFT, SECTOR_SIZE,
@@ -48,6 +50,7 @@ use super::{
 use crate::virtio::{
     ActivateError, InterruptTransport,
     block::{DiskFormat, SyncMode},
+    descriptor_utils::Reader,
 };
 
 /// Configuration options for disk caching.
@@ -79,12 +82,17 @@ impl CacheType {
     }
 }
 
+/// The most bytes of a write that are copied from guest memory at once to report them.
+pub(crate) const MAX_REPORTED_PIECE: usize = 1024 * 1024;
+
 /// Helper object for setting up all `Block` fields derived from its backing file.
 pub(crate) struct DiskProperties {
     cache_type: CacheType,
     pub(crate) file: Arc<RwLock<FormatAccess<Box<dyn DynStorage>>>>,
     nsectors: u64,
     image_id: Vec<u8>,
+    write_hook: Option<Arc<dyn BlockWriteHook>>,
+    reported_piece: RefCell<Vec<u8>>,
 }
 
 impl DiskProperties {
@@ -109,7 +117,89 @@ impl DiskProperties {
             nsectors: disk_size >> SECTOR_SHIFT,
             image_id: disk_image_id,
             file: disk_image,
+            write_hook: None,
+            reported_piece: RefCell::new(Vec::new()),
         })
+    }
+
+    pub fn with_write_hook(mut self, write_hook: Option<Arc<dyn BlockWriteHook>>) -> Self {
+        self.write_hook = write_hook;
+        self
+    }
+
+    /// The change to `nsectors` sectors from `sector`, if they lie inside the disk.
+    pub fn checked_range(
+        &self,
+        kind: BlockChangeKind,
+        sector: u64,
+        nsectors: u64,
+    ) -> Result<BlockChange, RequestError> {
+        if sector
+            .checked_add(nsectors)
+            .is_none_or(|end| end > self.nsectors)
+        {
+            return Err(RequestError::OutOfRange);
+        }
+        Ok(BlockChange {
+            kind,
+            offset: sector << SECTOR_SHIFT,
+            len: nsectors << SECTOR_SHIFT,
+        })
+    }
+
+    /// Ask the write hook about `change`, and make it with `apply` unless the hook objects.
+    pub fn change(
+        &self,
+        change: BlockChange,
+        apply: impl FnOnce(BlockChangeVerdict) -> Result<usize, RequestError>,
+    ) -> Result<usize, RequestError> {
+        let Some(hook) = &self.write_hook else {
+            return apply(BlockChangeVerdict::Proceed);
+        };
+        let verdict = hook
+            .before_write(change)
+            .map_err(RequestError::RefusedByWriteHook)?;
+        if verdict == BlockChangeVerdict::DropDiscard {
+            return if change.kind == BlockChangeKind::Discard {
+                Ok(0)
+            } else {
+                Err(RequestError::RefusedByWriteHook(io::Error::other(
+                    "only a discard can be dropped",
+                )))
+            };
+        }
+        let result = apply(verdict);
+        hook.done(change, result.is_ok());
+        result
+    }
+
+    /// Write `len` bytes from `reader` at `offset`, and report them to the write hook.
+    ///
+    /// The guest can change its buffers at any time, so each piece is copied once, and both the
+    /// disk and the hook get that copy. The pieces are bounded because descriptors that name the
+    /// same guest memory can make a request larger than guest RAM.
+    pub fn write_and_report(
+        &self,
+        reader: &mut Reader,
+        offset: u64,
+        len: usize,
+    ) -> io::Result<usize> {
+        let mut buffer = self.reported_piece.borrow_mut();
+        if buffer.len() < len.min(MAX_REPORTED_PIECE) {
+            buffer.resize(len.min(MAX_REPORTED_PIECE), 0);
+        }
+        let mut written = 0;
+        while written < len {
+            let piece = &mut buffer[..MAX_REPORTED_PIECE.min(len - written)];
+            reader.read_exact(piece)?;
+            let piece_offset = offset + written as u64;
+            self.file.write().unwrap().write(&piece[..], piece_offset)?;
+            if let Some(hook) = &self.write_hook {
+                hook.written(piece_offset, piece);
+            }
+            written += piece.len();
+        }
+        Ok(len)
     }
 
     pub fn nsectors(&self) -> u64 {
@@ -251,6 +341,7 @@ pub struct Block {
     disk_image_id: Vec<u8>,
     worker_thread: Option<JoinHandle<()>>,
     worker_stopfd: EventFd,
+    write_hook: Option<Arc<dyn BlockWriteHook>>,
     parallel_reads: bool,
     read_pool_size: Option<NonZeroUsize>,
 
@@ -371,9 +462,15 @@ impl Block {
             device_state: DeviceState::Inactive,
             worker_thread: None,
             worker_stopfd: EventFd::new(EFD_NONBLOCK)?,
+            write_hook: None,
             parallel_reads,
             read_pool_size,
         })
+    }
+
+    /// Have `hook` follow the changes that the guest makes to the disk from the next activation.
+    pub fn set_write_hook(&mut self, hook: Arc<dyn BlockWriteHook>) {
+        self.write_hook = Some(hook);
     }
 
     /// Provides the ID of this block device.
@@ -466,7 +563,8 @@ impl VirtioDevice for Block {
                 self.cache_type,
             )
             .map_err(|_| ActivateError::BadActivate)?,
-        };
+        }
+        .with_write_hook(self.write_hook.clone());
 
         let worker = BlockWorker::new(
             blk_q,

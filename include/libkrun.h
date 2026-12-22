@@ -1176,6 +1176,68 @@ typedef void (*krun_block_device_set_parallel_reads_fn)(KrunBlockDevice handle, 
 void krun_block_device_set_read_pool_size(KrunBlockDevice handle, uint32_t size);
 typedef void (*krun_block_device_set_read_pool_size_fn)(KrunBlockDevice handle, uint32_t size);
 
+/**
+ * Call `hook` before each change that the guest makes to the disk.
+ *
+ * `hook` is an
+ * `int32_t (*)(const void *user, uint32_t kind, uint64_t offset, uint64_t len)`.
+ * `kind` is 0 for a write, 1 for a write of zeroes and 2 for a discard. The byte range
+ * always lies inside the disk, and still holds its old bytes during the call. Requests
+ * outside the disk fail without a call. The return value decides what happens:
+ *
+ * - 0: the change proceeds.
+ * - 1: the change proceeds, and the function set with
+ *   [`set_written_hook`](Self::set_written_hook) gets the bytes of a write. Without such a
+ *   function, the request fails.
+ * - 2: a discard completes without changing the disk. Other requests fail.
+ * - Anything else: the request fails with an I/O error and the disk is unchanged.
+ *
+ * The hooks run on the device's worker thread, one at a time, and the guest's request waits
+ * for them.
+ *
+ * Returns [`ConfigurationError::InvalidArg`] if `hook` is null.
+ *
+ * `hook` must have the type above, which libkrun cannot check. `user` is passed to every
+ * hook as is. Both must stay valid, and usable from another thread, for as long as the VM
+ * exists.
+ */
+KrunResult krun_block_device_set_write_hook(KrunBlockDevice handle, const void* hook, const void* user, KrunError* err_out);
+typedef KrunResult (*krun_block_device_set_write_hook_fn)(KrunBlockDevice handle, const void* hook, const void* user, KrunError* err_out);
+
+/**
+ * Call `written` with the bytes of each write for which the write hook returned 1.
+ *
+ * `written` is a
+ * `void (*)(const void *user, uint64_t offset, const uint8_t *data, uint64_t len)`.
+ * It gets a write in order, in pieces of at most 1 MiB, each once it was written to the
+ * disk image.
+ * `data` is only valid during the call.
+ *
+ * Returns [`ConfigurationError::InvalidArg`] if `written` is null.
+ *
+ * `written` must have the type above, which libkrun cannot check, and stay valid for as long as
+ * the VM exists.
+ */
+KrunResult krun_block_device_set_written_hook(KrunBlockDevice handle, const void* written, KrunError* err_out);
+typedef KrunResult (*krun_block_device_set_written_hook_fn)(KrunBlockDevice handle, const void* written, KrunError* err_out);
+
+/**
+ * Call `done` when a change that the write hook let proceed has ended.
+ *
+ * `done` is a
+ * `void (*)(const void *user, uint32_t kind, uint64_t offset, uint64_t len, bool ok)`.
+ * It gets the arguments that the write hook got. If `ok` is false, the disk may hold a part
+ * of the change. It is not called for a request that the write hook failed, nor for a
+ * discard that it dropped.
+ *
+ * Returns [`ConfigurationError::InvalidArg`] if `done` is null.
+ *
+ * `done` must have the type above, which libkrun cannot check, and stay valid for as long as
+ * the VM exists.
+ */
+KrunResult krun_block_device_set_done_hook(KrunBlockDevice handle, const void* done, KrunError* err_out);
+typedef KrunResult (*krun_block_device_set_done_hook_fn)(KrunBlockDevice handle, const void* done, KrunError* err_out);
+
 void krun_block_device_destroy(KrunBlockDevice handle);
 typedef void (*krun_block_device_destroy_fn)(KrunBlockDevice handle);
 
