@@ -113,7 +113,9 @@ The guest ISA always matches the host ISA — KVM, HVF, and WHP use hardware vir
 
 ## Ravine fork rules
 
-This section applies only to `amontlabs/libkrun` on the `ravine` branch, in addition to the upstream rules above and [`CONTRIBUTING.md`](CONTRIBUTING.md). Never include this section, [`RAVINE.md`](RAVINE.md), the `README.md` fork notice, or `.github/workflows/ravine-release.yml` in any `pr/*` branch sent to `libkrun/libkrun`.
+This section applies only to `amontlabs/libkrun` on the `ravine` branch, in addition to the upstream rules above and [`CONTRIBUTING.md`](CONTRIBUTING.md). Never include this section, [`RAVINE.md`](RAVINE.md), [`UPSTREAMING.md`](UPSTREAMING.md), the `README.md` fork notice, or `.github/workflows/ravine-release.yml` in any `pr/*` branch sent to `libkrun/libkrun`.
+
+Before preparing or updating any upstream PR, read [`UPSTREAMING.md`](UPSTREAMING.md) for commit hygiene, PR description style, review expectations, and lessons learned.
 
 ### Branch discipline
 
